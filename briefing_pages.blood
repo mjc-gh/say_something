@@ -33,6 +33,7 @@ priv struct ReconciliationPlan {
 priv struct BriefingPage {
     pub ordinal: u64,
     pub group_ids: Vec<str>,
+    pub style: PresentationStyle,
     // Exact IDs assigned to groups on this page, including explicit
     // Superseded/Redundant links. These are proposals, never acknowledgements.
     pub receipt_ids: Vec<i64>,
@@ -68,12 +69,14 @@ priv fn push_input(mut inputs: Vec<BriefingInput>, item: BriefingInput) {
 }
 
 priv fn chunk_request_fits(cutoff_id: i64, move inputs: Vec<BriefingInput>) -> bool {
-    let request = try { prepare_briefing_request(cutoff_id, move inputs)? } catch {
+    let request = try { prepare_briefing_request_for_persona(cutoff_id, move inputs, neutral_persona())? } catch {
         BriefingFailure.EmptyInput | BriefingFailure.InvalidInput | BriefingFailure.RequestTooLarge |
             BriefingFailure.ResponseTooLarge | BriefingFailure.InvalidOutput | BriefingFailure.Coverage |
             BriefingFailure.SpeechTooLong => return false,
     }
-    request.len() <= BRIEFING_CHUNK_MAX_REQUEST_BYTES
+    // Reserve worst-case JSON escaping (six output bytes per control byte) for
+    // the bounded custom persona prompt.
+    request.len() + (PERSONA_MAX_PROMPT_BYTES * 6) <= BRIEFING_CHUNK_MAX_REQUEST_BYTES
 }
 
 priv fn inputs_within_cutoff(cutoff_id: i64, inputs: Vec<BriefingInput>) -> bool {
@@ -121,20 +124,6 @@ priv fn plan_reconciliation(cutoff_id: i64, inputs: Vec<BriefingInput>) -> Recon
     ReconciliationPlan { cutoff_id, input_count: inputs.len(), chunks }
 }
 
-priv fn render_group(group: FactGroup) -> str {
-    let lead = if !(group.timeline is TimelineAssessment.Ordered) {
-        "Unclear: "
-    } else {
-        match group.status {
-            .Resolved => "Resolved: ",
-            .Ongoing => "Ongoing: ",
-            .Uncertain => "Unclear: ",
-        }
-    }
-    let text = "${lead}${group.claim.trim()}"
-    if text.ends_with(".") || text.ends_with("!") || text.ends_with("?") { text } else { "${text}." }
-}
-
 priv fn page_receipts(result: StructuredConsolidation, group_ids: Vec<str>) -> Vec<i64> {
     let ids: Vec<i64> = []
     for link in result.links.view_of() {
@@ -143,28 +132,38 @@ priv fn page_receipts(result: StructuredConsolidation, group_ids: Vec<str>) -> V
     ids
 }
 
-priv fn page_speech(result: StructuredConsolidation, group_ids: Vec<str>) -> str {
+priv fn page_speech(result: StructuredConsolidation, group_ids: Vec<str>, style: PresentationStyle) -> str {
     let speech = ""
-    for group in result.groups.view_of() {
-        if !group_ids.contains(group.group_id) { continue }
+    for id in group_ids.view_of() {
+        let .Some(index) = group_index(result.groups, id) else { continue }
+        let group = result.groups[index]
         if !speech.is_empty() { speech.push(" ") }
-        speech.push(render_group(group))
+        speech.push(render_group_with_style(group, style))
     }
     speech
+}
+
+priv fn render_group_with_style(group: FactGroup, style: PresentationStyle) -> str {
+    let lead = presentation_lead(group, style)
+    let text = "${lead}${group.claim.trim()}"
+    if text.ends_with(".") || text.ends_with("!") || text.ends_with("?") { text } else { "${text}." }
 }
 
 // Validate the complete cutoff before assigning even the first page. This is
 // the cross-chunk barrier: local chunk outputs must first be reconciled into
 // one StructuredConsolidation with globally exact links and support IDs.
-priv fn plan_pages(cutoff_id: i64, inputs: Vec<BriefingInput>, result: StructuredConsolidation) -> PagePlan fails { BriefingFailure } {
+priv fn plan_pages_with_choices(cutoff_id: i64, inputs: Vec<BriefingInput>, result: StructuredConsolidation, choices: PresentationChoices) -> PagePlan fails { BriefingFailure } {
     if !inputs_within_cutoff(cutoff_id, inputs) { fail .InvalidInput }
     validate_consolidation(inputs, result)?
+    validate_presentation_choices(result, choices)?
     let pages: Vec<BriefingPage> = []
     let blocked: Vec<BlockedGroup> = []
     let current_ids: Vec<str> = []
-    for group in result.groups.view_of() {
-        let one: Vec<str> = [group.group_id.clone()].to_vec()
-        let one_speech = page_speech(result, one)
+    for group_id in choices.group_ids.view_of() {
+        let one: Vec<str> = [group_id.clone()].to_vec()
+        let .Some(group_index) = group_index(result.groups, group_id) else { fail .Coverage }
+        let group = result.groups[group_index]
+        let one_speech = page_speech(result, one, choices.style)
         if one_speech.len() > BRIEFING_PAGE_MAX_SPEECH_BYTES {
             blocked.push(BlockedGroup {
                 group_id: group.group_id.clone(),
@@ -176,13 +175,14 @@ priv fn plan_pages(cutoff_id: i64, inputs: Vec<BriefingInput>, result: Structure
         let candidate_ids: Vec<str> = []
         for saved in current_ids.view_of() { candidate_ids.push(saved.clone()) }
         candidate_ids.push(group.group_id.clone())
-        let candidate_speech = page_speech(result, candidate_ids)
+        let candidate_speech = page_speech(result, candidate_ids, choices.style)
         if !current_ids.is_empty() && (candidate_ids.len() > BRIEFING_PAGE_MAX_GROUPS || candidate_speech.len() > BRIEFING_PAGE_MAX_SPEECH_BYTES) {
             pages.push(BriefingPage {
                 ordinal: pages.len(),
                 group_ids: current_ids,
+                style: choices.style,
                 receipt_ids: page_receipts(result, current_ids),
-                speech: page_speech(result, current_ids),
+                speech: page_speech(result, current_ids, choices.style),
             })
             current_ids = [group.group_id.clone()].to_vec()
         } else {
@@ -193,11 +193,16 @@ priv fn plan_pages(cutoff_id: i64, inputs: Vec<BriefingInput>, result: Structure
         pages.push(BriefingPage {
             ordinal: pages.len(),
             group_ids: current_ids,
+            style: choices.style,
             receipt_ids: page_receipts(result, current_ids),
-            speech: page_speech(result, current_ids),
+            speech: page_speech(result, current_ids, choices.style),
         })
     }
     PagePlan { pages, blocked_groups: blocked }
+}
+
+priv fn plan_pages(cutoff_id: i64, inputs: Vec<BriefingInput>, result: StructuredConsolidation) -> PagePlan fails { BriefingFailure } {
+    plan_pages_with_choices(cutoff_id, inputs, result, neutral_presentation_choices(result))?
 }
 
 priv fn gate_page(
@@ -227,14 +232,17 @@ priv fn gate_page(
         return PageGateResult { status: .StaleOnly, page: .None, stale_group_ids: checked.stale_group_ids, progress: checked.progress }
     }
     let speech = ""
-    for group in result.groups.view_of() {
-        if !ready_ids.contains(group.group_id) { continue }
+    for id in page.group_ids.view_of() {
+        if !ready_ids.contains(id) { continue }
+        let .Some(index) = group_index(result.groups, id) else { fail .Coverage }
+        let group = result.groups[index]
         if !speech.is_empty() { speech.push(" ") }
-        speech.push(render_group(group))
+        speech.push(render_group_with_style(group, page.style))
     }
     let ready_page = BriefingPage {
         ordinal: page.ordinal,
         group_ids: ready_ids.clone(),
+        style: page.style,
         receipt_ids: page_receipts(result, ready_ids),
         speech,
     }
@@ -314,6 +322,31 @@ test "pages keep fact groups intact and propose only exactly linked IDs" {
     assert planned.pages[1].receipt_ids == [8i64].to_vec()
     assert page_transition(0) is .None
     assert page_transition(1) == .Some(BRIEFING_PAGE_PAUSE_MILLISECONDS)
+}
+
+test "persona page choices reorder intact groups and retain status labels and exact IDs" {
+    let inputs: Vec<BriefingInput> = [
+        BriefingInput { receipt_id: 1, received_ns_utc: 1, body: "synthetic resolved event", source: .Some("ci"), key: .Some("api") },
+        BriefingInput { receipt_id: 2, received_ns_utc: 2, body: "synthetic ongoing event", source: .Some("monitor"), key: .Some("disk") },
+    ].to_vec()
+    let result = StructuredConsolidation {
+        groups: [
+            FactGroup { group_id: "api", status: .Resolved, timeline: .Ordered, claim: "the API recovered", supporting_ids: [1i64].to_vec() },
+            FactGroup { group_id: "disk", status: .Ongoing, timeline: .Ordered, claim: "disk latency remains elevated", supporting_ids: [2i64].to_vec() },
+        ].to_vec(),
+        links: [
+            ReceiptLink { receipt_id: 1, relation: .Represented, group_id: "api" },
+            ReceiptLink { receipt_id: 2, relation: .Represented, group_id: "disk" },
+        ].to_vec(),
+    }
+    let choices = PresentationChoices { group_ids: ["disk", "api"].to_vec(), style: .Jarvis }
+    let planned = plan_pages_with_choices(2, inputs, result, choices)?
+    assert planned.pages.len() == 1
+    assert planned.pages[0].group_ids == ["disk", "api"].to_vec()
+    assert planned.pages[0].receipt_ids == [1i64, 2i64].to_vec()
+    assert planned.pages[0].speech.starts_with("Ongoing: disk latency remains elevated.")
+    assert planned.pages[0].speech.contains("Confirmed resolved: the API recovered.")
+    assert (try { plan_pages_with_choices(2, inputs, result, PresentationChoices { group_ids: ["disk"].to_vec(), style: .Butler })? }) is .Err(BriefingFailure.Coverage)
 }
 
 test "absence pauses a page and freshness blocks matching group but not independent group" {

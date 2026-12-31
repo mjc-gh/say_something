@@ -183,7 +183,7 @@ fn report_failure(failure: AppError) -> u8 needs { std.sys.Stdio } {
         AppError.TooLong => "say_something: input exceeds the 16384-byte or metadata limit\n",
         AppError.Empty => "say_something: input must contain non-whitespace text\n",
         AppError.Metadata => "say_something: --source and --key must be supplied together and within their limits\n",
-        AppError.Config => "say_something: config.toml is invalid or unreadable; batch_window_minutes must be 1 through 15\n",
+        AppError.Config => "say_something: config.toml is invalid or unreadable; check batch_window_minutes and the selected persona\n",
         AppError.Full => "say_something: durable queue is full; no update was accepted\n",
         AppError.Storage => "say_something: private queue state is unavailable or could not be committed\n",
         AppError.StdinRead => "say_something: could not read standard input\n",

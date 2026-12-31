@@ -55,6 +55,28 @@ The batch window is read from `config.toml` under the user's config directory:
 batch_window_minutes = 5
 ```
 
+The same local file may select `persona = "neutral"` (the default), `"jarvis"`, or
+`"gilded_age_butler"`. A custom persona can be defined with a multiline `system_prompt`:
+
+```toml
+persona = "mission_control"
+
+[personas.mission_control]
+system_prompt = """
+Lead with unresolved blockers that need attention. Then mention meaningful recoveries.
+Use short, calm sentences.
+"""
+```
+
+Persona names are limited to 64 ASCII letters, digits, `_`, or `-`; preset names are reserved. A
+custom prompt must be non-empty and at most 4,096 UTF-8 bytes. Config files are bounded to 32 KiB;
+an unknown selected name or invalid selected prompt makes config invalid. Persona prompts guide tone
+and ordering only: fixed application rules take precedence, caller data remains a separate data
+payload, and presentation accepts only validated group ordering/style choices. Rendering uses the
+existing fact claims and fixed status labels, validates exact coverage, and does not accept a free-text
+rewrite. Voice is not a persona setting and remains a separate local speech-backend concern. `push`
+has no persona option and cannot select or modify the configured persona.
+
 It defaults to 5 minutes and accepts only integers from 1 through 15. The configured interval
 starts with the oldest pending receipt and later pushes do not reset it. `status` reports the pending
 count, a wall-clock estimate, a content-free block reason and affected receipt IDs; it never prints
@@ -89,6 +111,23 @@ they do not play audio or access the network. Blood 0.0.28 provides child-proces
 operations, but this implementation has no real speech child/backend and therefore does not attempt
 automatic delivery or claim cancellation behavior. Native presence probes, delivery, acknowledgements,
 and model summarization remain unavailable until their platform checks are completed.
+
+## 05c personas without changing facts (not connected to delivery)
+
+Tracer bullet 05c adds the three built-in personas and named custom local prompts. Consolidation and
+presentation system-message builders place the selected persona instruction before fixed, higher-
+priority application rules; serialized caller batches and existing fact groups stay in separate data
+payloads. Presentation accepts only an exact permutation of validated group IDs and one supported
+style enum. Code renders the existing claims with fixed status/timeline labels and enforces the speech
+budget; unsupported, duplicate, omitted, or unknown group IDs fail closed. The presentation layer
+cannot rewrite claims or IDs. Existing 05a reconciliation IDs, coverage, and 05b page boundaries and
+freshness logic remain in force.
+
+This remains a library-level, deterministic implementation only. Neither the presence-gated worker nor
+either provider is connected to persona requests; no network, audio, acknowledgements, or service were
+enabled. See [tests/fixtures/05c-evaluation.md](tests/fixtures/05c-evaluation.md) for synthetic
+required/forbidden facts and the separate credentialed manual procedure. No live provider/model/persona
+evaluation or playback acceptance has been performed.
 
 ## OpenRouter component (not connected to delivery)
 

@@ -140,6 +140,27 @@ TOML
 [ "$(status_count)" -eq "$before" ]
 ! grep -q 'secret missing key\|invalid config must not enqueue' "$tmp/stderr"
 
+# Selected personas validate locally; invalid selections fail closed and never enqueue, while a
+# bounded multiline prompt remains local and independent of a voice setting.
+cat >"$XDG_CONFIG_HOME/say_something/config.toml" <<'TOML'
+persona = "not_configured"
+TOML
+expect_failure "$binary" push 'synthetic update with invalid persona selection'
+[ "$(sqlite3 "$XDG_STATE_HOME/say_something/queue.sqlite" 'SELECT count(*) FROM pending')" -eq "$before" ]
+! grep -q 'synthetic update with invalid persona selection' "$tmp/stderr"
+cat >"$XDG_CONFIG_HOME/say_something/config.toml" <<'TOML'
+batch_window_minutes = 1
+persona = "mission_control"
+voice = "Alex"
+
+[personas.mission_control]
+system_prompt = """
+Lead with blockers.
+Mention recoveries second.
+"""
+TOML
+[ "$(status_count)" -eq "$before" ]
+
 # Cross-process contention and fresh-process reopen all share the private XDG queue.
 i=1
 while [ "$i" -le 12 ]; do

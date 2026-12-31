@@ -12,7 +12,7 @@ const NANOSECONDS_PER_SECOND: u64 = 1000000000
 const NANOSECONDS_PER_MINUTE: u64 = 60000000000
 const WRITER_WAIT_MILLISECONDS: i64 = 3000
 const DEFAULT_IDLE_THRESHOLD_SECONDS: u64 = 120
-const CONFIG_MAX_BYTES: u64 = 4096
+const CONFIG_MAX_BYTES: u64 = 32768
 const PRIVATE_FILE_MODE: u32 = 0o600
 const FILE_MODE_MASK: u32 = 0o777
 
@@ -162,6 +162,7 @@ fn validate_request(body: str, source: Option<str>, key: Option<str>) fails { Ap
 }
 
 fn parse_batch_window(text: str) -> i64 fails { AppError } {
+    let _persona = try { parse_persona_config(text)? } catch { _ => fail .Config }
     let root = try { toml.parse(text)? } catch { _ => fail .Config }
     let value = match root.get("batch_window_minutes") {
         .Some(toml.Value.Int { v }) => v,
@@ -513,7 +514,14 @@ test "batch config defaults and validates 1 through 15 minutes" {
     assert parse_batch_window("")? == 5
     assert parse_batch_window("batch_window_minutes = 1")? == 1
     assert parse_batch_window("batch_window_minutes = 15")? == 15
-    for text in ["batch_window_minutes = 0", "batch_window_minutes = 16", "batch_window_minutes = \"5\"", "not = ["] {
+    assert parse_batch_window("persona = \"jarvis\"\nvoice = \"Alex\"\n")? == 5
+    for text in [
+        "batch_window_minutes = 0",
+        "batch_window_minutes = 16",
+        "batch_window_minutes = \"5\"",
+        "not = [",
+        "persona = \"unconfigured\"",
+    ] {
         assert (try { parse_batch_window(text)? }) is .Err(AppError.Config)
     }
 }
