@@ -1,0 +1,7 @@
+Package {
+    name: "say_something"
+    version: "0.1.0"
+    entry: "say_something.main"
+    toolchain: "0.0.28"
+    caps: [.Stdio]
+}

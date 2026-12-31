@@ -1,0 +1,13 @@
+namespace say_something
+
+fn scaffold_status() -> str {
+    "say_something: Blood scaffold; local speech is not implemented yet.\n"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(scaffold_status())?
+}
+
+test "scaffold reports that speech is not implemented" {
+    assert scaffold_status().contains("local speech is not implemented yet")
+}
