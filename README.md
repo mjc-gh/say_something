@@ -134,6 +134,28 @@ sockets. `push` and `status` do not consult model setup or access the network. D
 acceptance, audio delivery, presence-gated worker integration, and credential-backed requests have
 not been performed.
 
+## 05a structured consolidation core (not connected to delivery)
+
+Tracer bullet 05a adds reusable typed batch, group, status, timeline and receipt-link DTOs in
+`briefing.blood`. The request builder serializes a supplied whole backlog with its committed
+receipt-ID cutoff, receipt-ordered IDs, UTC Unix-nanosecond timestamps, bodies, and complete optional
+source/key pairs. It rejects a batch rather than partially encoding it when the 256 KiB request,
+64 KiB response, or 4 KiB utterance budget is exceeded. Output validation requires every input ID
+exactly once, rejects unknown, duplicate or conflicting assignments, and permits cross-receipt
+grouping and superseded/redundant links only for the same complete source/key pair. A resolved status
+also requires an explicit `Ordered` model timeline assessment; ambiguous/delayed/conflicting status
+cannot be rendered as resolved. Speech is assembled in code with neutral status labels, with no
+free-text tone/persona layer.
+
+The same module offers per-group freshness cursors over post-cutoff arrivals, comparing only complete
+source/key pairs, and a two-recomputation bound. These are deterministic policy primitives, not a
+worker integration. The module neither calls the disconnected OpenRouter/Anthropic components nor
+reads the queue, checks presence, plays audio, or acknowledges receipts. An arrival after the final
+freshness check remains pending for the next delivery. Automated tests use synthetic fixtures only.
+Required/forbidden evaluation facts, reproducible credentialed evaluation steps, and known limits
+are in [tests/fixtures/05a-evaluation.md](tests/fixtures/05a-evaluation.md). No live provider/model
+evaluation or audio acceptance has been performed.
+
 Enabling cloud summarization in a future integrated build opts eligible queued updates into transfer:
 selected update text, source/key metadata when present, and neutral system instructions leave the
 machine. OpenRouter may route requests to upstream providers; this app does not constrain upstream
