@@ -1,6 +1,6 @@
 # say_something
 
-A Blood CLI for batching updates into short, locally spoken briefings when the desktop user is present. The current checkout is a development scaffold, not yet a speech or queue implementation. Start with the [tracer-bullet roadmap](plans/README.md).
+A Blood CLI for batching updates into short, locally spoken briefings when the desktop user is present. The current development slice offers immediate local speech; durable batching, presence checks, and summarization belong to later slices. Start with the [tracer-bullet roadmap](plans/README.md).
 
 ## Blood development
 
@@ -30,7 +30,28 @@ blood lint
 blood test
 mkdir -p build
 blood build -o build/say_something
-./build/say_something
+./build/say_something push "your build passed"
 ```
 
-The binary prints a scaffold status line without speaking or starting a worker. As later slices add locked packages, fetch them during setup, then run the checks above offline. See [AGENTS.md](AGENTS.md) for implementation and handoff rules.
+To speak one short message locally during development:
+
+```sh
+blood run -- push "your build passed"
+printf '%s\n' "a message from standard input" | build/say_something push --stdin
+```
+
+Messages are limited to **16,384 UTF-8 bytes** in either input form. This direct `push` path
+speaks immediately without presence detection; do not install it as an unattended notification
+service.
+
+The macOS adapter invokes the built-in `say` command, which uses the selected system voice. On
+Linux, install Speech Dispatcher plus a configured synthesis module and its voice. For
+Debian/Ubuntu, the `speech-dispatcher` package and a module such as `espeak-ng` are common
+starting points. Make sure `spd-say` can speak from your desktop session. `spd-say` depends on a
+running local Speech Dispatcher service and a usable output module. The application does not start
+or configure that service for you. Actual audio playback has not yet been live-verified on this
+checkout. Linux desktop/session/backend combinations still need live verification; these setup
+notes are not a support claim.
+
+See [slice 01](plans/01-local-speech.md) for the deliberately narrow scope, test strategy, and
+live acceptance checks. Automated checks use fake executables and never play audio.

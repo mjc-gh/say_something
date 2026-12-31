@@ -1,13 +1,210 @@
 namespace say_something
 
-fn scaffold_status() -> str {
-    "say_something: Blood scaffold; local speech is not implemented yet.\n"
+const MAX_TEXT_BYTES: u64 = 16384
+
+@derive(Copy, Show)
+enum CliFailure {
+    Usage,
+    InvalidUtf8,
+    TooLong,
+    Empty,
+    StdinRead,
+    BackendUnavailable,
+    BackendFailed,
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(scaffold_status())?
+enum Input {
+    Text(str),
+    Stdin,
 }
 
-test "scaffold reports that speech is not implemented" {
-    assert scaffold_status().contains("local speech is not implemented yet")
+service Speaker {
+    fn speak(text: str) fails { CliFailure }
+}
+
+layer SystemSpeaker: Speaker needs { std.sys.Process } {
+    fn speak(text: str) fails { CliFailure } {
+        let program = match std.os.target() {
+            .MacOs => "say",
+            .Linux => "spd-say",
+            _ => fail .BackendUnavailable,
+        }
+        let command = std.sys.command(program)
+        if std.os.target() is .MacOs {
+            command.args.push("-f")
+            command.args.push("-")
+        } else {
+            command.args.push("-w")
+            command.args.push("-e")
+        }
+        let options = std.sys.SpawnOptions.piped()
+        options.stdout = .Null
+        options.stderr = .Null
+        let child = std.sys.spawn_io(command, options) catch {
+            _ => fail .BackendUnavailable
+        }
+        child.write_all(std.bytes.of_str(text)) catch {
+            _ => {
+                std.sys.IoChild.abort(move child)
+                fail .BackendUnavailable
+            }
+        }
+        child.close_stdin()
+        let status = std.sys.IoChild.wait(move child) catch {
+            _ => fail .BackendUnavailable
+        }
+        if status is .Code { code: 0 } {
+            ()
+        } else {
+            fail .BackendFailed
+        }
+    }
+}
+
+fn decode_args(raw: Vec<std.bytes.Bytes>) -> Vec<str> fails { CliFailure } {
+    let args: Vec<str> = []
+    for i in 0..raw.len() {
+        let .Some(arg) = raw.get_view(i) else { fail .InvalidUtf8 }
+        let text = arg.to_str() catch { _ => fail .InvalidUtf8 }
+        args.push(text)
+    }
+    args
+}
+
+fn parse_input(args: Vec<str>) -> Input fails { CliFailure } {
+    if args.len() == 0 || args[0] != "push" {
+        fail .Usage
+    }
+    if args.len() == 2 && args[1] == "--stdin" {
+        return .Stdin
+    }
+    if args.len() == 3 && args[1] == "--" {
+        return .Text(args[2].clone())
+    }
+    if args.len() == 2 && !args[1].starts_with("-") {
+        return .Text(args[1].clone())
+    }
+    fail .Usage
+}
+
+fn validate_text(text: str) -> str fails { CliFailure } {
+    if text.len() > MAX_TEXT_BYTES {
+        fail .TooLong
+    }
+    if text.trim().is_empty() {
+        fail .Empty
+    }
+    text.clone()
+}
+
+fn read_stdin() -> str needs { std.sys.Stdio } fails { CliFailure } {
+    let bytes = std.sys.Stdio.read_all_bytes(MAX_TEXT_BYTES) catch {
+        e => {
+            if e.kind is .Invalid && e.path == "<stdin>" {
+                fail .TooLong
+            } else {
+                fail .StdinRead
+            }
+        }
+    }
+    let text = bytes.to_str() catch { _ => fail .InvalidUtf8 }
+    validate_text(text)?
+}
+
+fn execute() needs { std.sys.Env, std.sys.Stdio, Speaker } fails { CliFailure } {
+    let args = decode_args(std.os.args_bytes())?
+    let input = parse_input(args)?
+    let text = match input {
+        Input.Text(text) => validate_text(text)?,
+        Input.Stdin => read_stdin()?,
+    }
+    Speaker.speak(text)?
+}
+
+fn report_failure(failure: CliFailure) -> u8 needs { std.sys.Stdio } {
+    let message = match failure {
+        CliFailure.Usage => "usage: say_something push TEXT | say_something push --stdin | say_something push -- TEXT\n",
+        CliFailure.InvalidUtf8 => "say_something: input must be valid UTF-8\n",
+        CliFailure.TooLong => "say_something: input exceeds the 16384-byte limit\n",
+        CliFailure.Empty => "say_something: input must contain non-whitespace text\n",
+        CliFailure.StdinRead => "say_something: could not read standard input\n",
+        CliFailure.BackendUnavailable => "say_something: speech backend could not start; install macOS Speech or Speech Dispatcher (spd-say)\n",
+        CliFailure.BackendFailed => "say_something: speech backend failed; check the local speech service and try again\n",
+    }
+    std.sys.Stdio.eprintln(message)
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, SystemSpeaker } {
+        try {
+            execute()?
+            0
+        } catch {
+            failure => report_failure(failure),
+        }
+    }
+}
+
+test "push text input and delimiter are parsed literally" {
+    let args: Vec<str> = []
+    args.push("push")
+    args.push("--")
+    args.push("-literal punctuation:!? ")
+    let input = parse_input(args)?
+    assert input is Input.Text("-literal punctuation:!? ")
+}
+
+test "push supports stdin and one positional message" {
+    let stdin_args: Vec<str> = []
+    stdin_args.push("push")
+    stdin_args.push("--stdin")
+    assert parse_input(stdin_args)? is Input.Stdin
+
+    let text_args: Vec<str> = []
+    text_args.push("push")
+    text_args.push("text")
+    assert parse_input(text_args)? is Input.Text("text")
+}
+
+test "push rejects conflicting and option-looking input" {
+    let args: Vec<str> = []
+    args.push("push")
+    args.push("--stdin")
+    args.push("extra")
+    let rejected = try { parse_input(args)? }
+    assert rejected is .Err(CliFailure.Usage)
+
+    let option_args: Vec<str> = []
+    option_args.push("push")
+    option_args.push("-literal")
+    let option_rejected = try { parse_input(option_args)? }
+    assert option_rejected is .Err(CliFailure.Usage)
+}
+
+test "text accepts exact byte cap and rejects one byte over" {
+    let exact = ""
+    for _ in 0..MAX_TEXT_BYTES {
+        exact.push("x")
+    }
+    assert validate_text(exact)?.len() == MAX_TEXT_BYTES
+    exact.push("x")
+    let too_long = try { validate_text(exact)? }
+    assert too_long is .Err(CliFailure.TooLong)
+}
+
+test "text rejects empty and whitespace-only messages" {
+    let empty = try { validate_text("")? }
+    let whitespace = try { validate_text(" \n\t")? }
+    assert empty is .Err(CliFailure.Empty)
+    assert whitespace is .Err(CliFailure.Empty)
+}
+
+test "raw command line arguments reject invalid UTF-8" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(0xff)
+    let args: Vec<std.bytes.Bytes> = []
+    args.push(raw)
+    let invalid = try { decode_args(args)? }
+    assert invalid is .Err(CliFailure.InvalidUtf8)
 }
