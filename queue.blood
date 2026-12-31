@@ -94,6 +94,7 @@ service QueueStore {
     fn enqueue(state_dir: str, body: str, source: Option<str>, key: Option<str>) -> i64 fails { AppError }
     fn snapshot(state_dir: str, cutoff_id: Option<i64>) -> QueueSnapshot fails { AppError }
     fn discard(state_dir: str, ids: Vec<i64>) fails { AppError }
+    fn complete_delivery(state_dir: str, final_text: str, ids: Vec<i64>, history_config: HistoryConfig) fails { AppError }
 }
 
 @derive(Copy, Show)
@@ -140,6 +141,12 @@ layer SqliteQueue: QueueStore needs { std.sys.Fs, std.sys.Clock, ClockSource } {
     fn discard(state_dir: str, ids: Vec<i64>) fails { AppError } {
         discard_sqlite(state_dir, ids)?
     }
+
+    fn complete_delivery(state_dir: str, final_text: str, ids: Vec<i64>, history_config: HistoryConfig) fails { AppError } {
+        // This transaction API is deliberately not called by the worker until successful,
+        // cancellable playback has a live-verified integration.
+        complete_delivery_sqlite(state_dir, final_text, ids, history_config.enabled)?
+    }
 }
 
 fn validate_request(body: str, source: Option<str>, key: Option<str>) fails { AppError } {
@@ -163,6 +170,7 @@ fn validate_request(body: str, source: Option<str>, key: Option<str>) fails { Ap
 
 fn parse_batch_window(text: str) -> i64 fails { AppError } {
     let _persona = try { parse_persona_config(text)? } catch { _ => fail .Config }
+    let _history = try { parse_history_config(text)? } catch { _ => fail .Config }
     let root = try { toml.parse(text)? } catch { _ => fail .Config }
     let value = match root.get("batch_window_minutes") {
         .Some(toml.Value.Int { v }) => v,
@@ -349,7 +357,10 @@ fn make_database(state_dir: str) -> bsqlite.Database needs { std.sys.Fs } fails 
 
 fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { AppError } {
     let _ = try {
-        db.exec("CREATE TABLE IF NOT EXISTS pending (receipt_id INTEGER PRIMARY KEY AUTOINCREMENT, received_ns INTEGER NOT NULL, body TEXT NOT NULL, source TEXT, item_key TEXT)")?
+        db.transaction_immediate(|mut tx: bsqlite.Database| {
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS pending (receipt_id INTEGER PRIMARY KEY AUTOINCREMENT, received_ns INTEGER NOT NULL, body TEXT NOT NULL, source TEXT, item_key TEXT)")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS spoken_history (history_id INTEGER PRIMARY KEY AUTOINCREMENT, completed_ns INTEGER NOT NULL, final_text TEXT NOT NULL)")?
+        })?
     } catch { _ => fail .Storage }
 }
 

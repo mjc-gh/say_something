@@ -5,6 +5,7 @@ enum Command {
     Status { ids: bool },
     Worker,
     Discard { ids: Vec<i64> },
+    History { limit: u64, clear: bool },
 }
 
 enum InputMode { Unset, Stdin, Text(str) }
@@ -20,6 +21,14 @@ fn decode_args(raw: Vec<std.bytes.Bytes>) -> Vec<str> fails { AppError } {
 }
 
 fn parse_command(args: Vec<str>) -> Command fails { AppError } {
+    if args.len() > 0 && args[0] == "history" {
+        if args.len() == 1 { return Command.History { limit: DEFAULT_HISTORY_LIMIT, clear: false } }
+        if args.len() == 2 && args[1] == "--clear" { return Command.History { limit: DEFAULT_HISTORY_LIMIT, clear: true } }
+        if args.len() == 3 && args[1] == "--limit" {
+            return Command.History { limit: parse_history_limit(args[2])?, clear: false }
+        }
+        fail .Usage
+    }
     if args.len() > 0 && args[0] == "status" {
         if args.len() == 1 { return Command.Status { ids: false } }
         if args.len() == 2 && args[1] == "--ids" { return Command.Status { ids: true } }
@@ -112,6 +121,7 @@ fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Cloc
     let command = parse_command(args)?
     let config_dir = config_directory()?
     let window = load_batch_window(config_dir)?
+    let history_config = load_history_config(config_dir)?
     let state_dir = state_directory()?
     match command {
         .Status { ids } => {
@@ -122,6 +132,8 @@ fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Cloc
         .Worker => {
             let worker_lock = acquire_worker_lock()?
             defer std.sys.Fs.Lock.release(move worker_lock)
+            // Retention is upkeep, independent of the opt-in recording switch.
+            expire_history_sqlite(state_dir, ClockSource.wall_ns(), history_config.retention_days)?
             let snapshot = QueueStore.snapshot(state_dir, .None)?
             let result = PresenceService.probe(DEFAULT_IDLE_THRESHOLD_SECONDS)
             // Native probes and playback are deliberately unsupported until live acceptance.
@@ -131,6 +143,22 @@ fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Cloc
         }
         .Discard { ids } => {
             QueueStore.discard(state_dir, ids)?
+        }
+        .History { limit, clear } => {
+            if clear {
+                clear_history_sqlite(state_dir)?
+                let _ = try { std.sys.Stdio.write_out("history cleared\n")? } catch { _ => fail .Storage }
+            } else {
+                let entries = read_history_sqlite(state_dir, ClockSource.wall_ns(), history_config.retention_days, limit)?
+                if entries.is_empty() {
+                    let _ = try { std.sys.Stdio.write_out("history: empty\n")? } catch { _ => fail .Storage }
+                }
+                for entry in entries.view_of() {
+                    let timestamp = history_timestamp(entry.completed_ns)
+                    let text = escape_terminal_controls(entry.final_text)?
+                    let _ = try { std.sys.Stdio.write_out("${timestamp}\t${text}\n")? } catch { _ => fail .Storage }
+                }
+            }
         }
         .Push { stdin, body, source, key } => {
             let text = if stdin {
@@ -178,12 +206,12 @@ fn acquire_worker_lock() -> std.sys.Fs.Lock needs { std.sys.Env, std.sys.Fs, std
 
 fn report_failure(failure: AppError) -> u8 needs { std.sys.Stdio } {
     let message = match failure {
-        AppError.Usage => "usage: say_something push [--stdin | --] [--source SOURCE --key KEY] TEXT | status [--ids] | worker | discard ID...\n",
+        AppError.Usage => "usage: say_something push [--stdin | --] [--source SOURCE --key KEY] TEXT | status [--ids] | worker | discard ID... | history [--limit 1..100 | --clear]\n",
         AppError.InvalidUtf8 => "say_something: input must be valid UTF-8\n",
         AppError.TooLong => "say_something: input exceeds the 16384-byte or metadata limit\n",
         AppError.Empty => "say_something: input must contain non-whitespace text\n",
         AppError.Metadata => "say_something: --source and --key must be supplied together and within their limits\n",
-        AppError.Config => "say_something: config.toml is invalid or unreadable; check batch_window_minutes and the selected persona\n",
+        AppError.Config => "say_something: config.toml is invalid or unreadable; check batch_window_minutes, the selected persona, and history retention settings\n",
         AppError.Full => "say_something: durable queue is full; no update was accepted\n",
         AppError.Storage => "say_something: private queue state is unavailable or could not be committed\n",
         AppError.StdinRead => "say_something: could not read standard input\n",
@@ -224,6 +252,14 @@ test "push parses stdin and status and rejects conflicting forms" {
     assert (try { parse_command(duplicate)? }) is .Err(AppError.Usage)
     let worker: Vec<str> = ["worker"].to_vec()
     assert parse_command(worker)? is Command.Worker
+    let history: Vec<str> = ["history"].to_vec()
+    assert parse_command(history)? is Command.History { limit: 20, clear: false }
+    let limited: Vec<str> = ["history", "--limit", "100"].to_vec()
+    assert parse_command(limited)? is Command.History { limit: 100, clear: false }
+    let clear: Vec<str> = ["history", "--clear"].to_vec()
+    assert parse_command(clear)? is Command.History { clear: true, .. }
+    let bad_history: Vec<str> = ["history", "--limit", "101"].to_vec()
+    assert (try { parse_command(bad_history)? }) is .Err(AppError.Usage)
     let conflict: Vec<str> = ["push", "--stdin", "text"].to_vec()
     assert (try { parse_command(conflict)? }) is .Err(AppError.Usage)
     let missing_pair: Vec<str> = ["push", "--source", "ci", "text"].to_vec()

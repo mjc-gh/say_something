@@ -254,4 +254,36 @@ XDG_CONFIG_HOME="$tmp/invalid-model-config" XDG_STATE_HOME="$tmp/invalid-model-s
 grep -qx 'pending: 1' "$tmp/stdout"
 ! grep -q 'synthetic local-only update' "$tmp/stdout" "$tmp/stderr"
 
-echo "presence-gated blocked-mode smoke: passed (no audio or network)"
+# The previous-schema fixture upgrades in place. Worker upkeep expires old history even with
+# recording disabled, preserves pending IDs/order, and the history CLI safely escapes controls.
+legacy_history_state="$tmp/legacy-history-state"
+mkdir -m 700 -p "$legacy_history_state/say_something"
+sqlite3 "$legacy_history_state/say_something/queue.sqlite" < tests/fixtures/06-pending-only-schema.sql
+chmod 600 "$legacy_history_state/say_something/queue.sqlite"
+cat >"$XDG_CONFIG_HOME/say_something/config.toml" <<'TOML'
+batch_window_minutes = 1
+
+[history]
+enabled = false
+retention_days = 30
+TOML
+XDG_STATE_HOME="$legacy_history_state" "$binary" history >"$tmp/stdout" 2>"$tmp/stderr"
+grep -qx 'history: empty' "$tmp/stdout"
+[ "$(sqlite3 "$legacy_history_state/say_something/queue.sqlite" 'SELECT count(*) FROM pending')" -eq 2 ]
+[ "$(sqlite3 "$legacy_history_state/say_something/queue.sqlite" 'SELECT count(*) FROM sqlite_master WHERE type = "table" AND name = "spoken_history"')" -eq 1 ]
+sqlite3 "$legacy_history_state/say_something/queue.sqlite" \
+    "INSERT INTO spoken_history(completed_ns, final_text) VALUES(1, 'expired synthetic'); INSERT INTO spoken_history(completed_ns, final_text) VALUES(2000000000000000000, 'safe' || char(10) || char(27) || '[31m');"
+XDG_STATE_HOME="$legacy_history_state" "$binary" worker >"$tmp/stdout" 2>"$tmp/stderr"
+grep -qx 'blocked_ids: 41,77' "$tmp/stdout"
+[ "$(sqlite3 "$legacy_history_state/say_something/queue.sqlite" 'SELECT count(*) FROM spoken_history WHERE completed_ns = 1')" -eq 0 ]
+[ "$(sqlite3 "$legacy_history_state/say_something/queue.sqlite" 'SELECT count(*) FROM pending')" -eq 2 ]
+XDG_STATE_HOME="$legacy_history_state" "$binary" history --limit 1 >"$tmp/stdout" 2>"$tmp/stderr"
+grep -Fq 'safe\x0A\x1B[31m' "$tmp/stdout"
+expect_failure "$binary" history --limit 101
+XDG_STATE_HOME="$legacy_history_state" "$binary" history --clear >"$tmp/stdout" 2>"$tmp/stderr"
+grep -qx 'history cleared' "$tmp/stdout"
+[ "$(sqlite3 "$legacy_history_state/say_something/queue.sqlite" 'SELECT count(*) FROM spoken_history')" -eq 0 ]
+XDG_STATE_HOME="$legacy_history_state" "$binary" status --ids >"$tmp/stdout" 2>"$tmp/stderr"
+grep -qx 'pending_ids: 41,77' "$tmp/stdout"
+
+echo "history and presence-gated blocked-mode smoke: passed (no audio or network)"

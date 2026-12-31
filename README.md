@@ -104,6 +104,37 @@ and `fullfsync=ON`. Its writer commit flushes the journal/database and parent di
 additional per-queue lock serializes producers and snapshots, waiting at most three seconds before
 reporting a content-free failure. Receipt content is bound as SQL parameters.
 
+## Spoken history (opt-in, not connected to delivery)
+
+The local config may contain:
+
+```toml
+[history]
+enabled = false
+retention_days = 30
+```
+
+`enabled` defaults to `false`; `retention_days` defaults to 30 and accepts integers from 1 through
+36,500. Disabling recording does not hide unexpired prior entries. `say_something history` shows up to
+20 recent entries newest first; `history --limit N` accepts 1–100 and `history --clear` clears only
+history. Display timestamps are RFC 3339 UTC (`Z`), and terminal control bytes and Unicode line
+separators in the stored text are escaped. Reads and normal worker upkeep expire rows completed at or
+before `now - retention_days`; the worker does this even when recording is disabled. `history --clear`
+is a logical deletion, not secure erasure from backups, filesystem snapshots, flash storage, or other
+disk remnants.
+
+The private `spoken_history` SQLite table is separate from `pending` in `queue.sqlite`, under the same
+0600 database/sidecar protections. The queue adapter exposes one transaction API that, when called
+after playback success, stores the exact final TTS text and UTC nanosecond completion time together
+with acknowledgement of the exact pending IDs. Automated tests exercise that boundary with a fake
+speaker, including failures and rollback. **No production worker calls this API yet:** presence,
+playback completion, and cancellation are still unverified, and `worker` remains blocked without
+speaking, acknowledging, requesting a provider, or generating history. As a result the current CLI can
+inspect and clear history, but this build does not claim actual delivered history. Even after future
+integration, it will represent confirmed backend completions: partial speech followed by failure, or a
+crash after playback before the atomic commit, may mean the user heard a recap that history misses and
+the pending batch can replay.
+
 Run deterministic native CLI contention/reopen smoke checks with `tests/smoke.sh build/say_something`
 (the smoke script uses the host `sqlite3` CLI for independent file inspection).
 Automated tests use synthetic content, temporary XDG trees, fake clocks and fake presence results;

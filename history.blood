@@ -1,0 +1,386 @@
+namespace say_something
+
+const DEFAULT_HISTORY_RETENTION_DAYS: i64 = 30
+const MAX_HISTORY_RETENTION_DAYS: i64 = 36500
+const DEFAULT_HISTORY_LIMIT: u64 = 20
+const MAX_HISTORY_LIMIT: u64 = 100
+const NANOSECONDS_PER_DAY: i64 = 86400000000000
+
+@derive(Copy)
+struct HistoryConfig {
+    enabled: bool,
+    retention_days: i64,
+}
+
+struct HistoryEntry {
+    history_id: i64,
+    completed_ns: i64,
+    final_text: str,
+}
+
+@derive(Copy)
+enum PlaybackOutcome { Completed, Failed, Cancelled }
+
+service FakeSpeaker {
+    fn speak(text: str) -> PlaybackOutcome
+}
+
+layer FakeSpeakerCompleted: FakeSpeaker {
+    fn speak(text: str) -> PlaybackOutcome {
+        let _exact_tts_input = text
+        PlaybackOutcome.Completed
+    }
+}
+
+layer FakeSpeakerFailed: FakeSpeaker {
+    fn speak(text: str) -> PlaybackOutcome {
+        let _exact_tts_input = text
+        PlaybackOutcome.Failed
+    }
+}
+
+layer FakeSpeakerCancelled: FakeSpeaker {
+    fn speak(text: str) -> PlaybackOutcome {
+        let _exact_tts_input = text
+        PlaybackOutcome.Cancelled
+    }
+}
+
+fn parse_history_config(text: str) -> HistoryConfig fails { AppError } {
+    let root = try { toml.parse(text)? } catch { _ => fail .Config }
+    let .Some(table) = root.get_table("history") else {
+        if root.get("history") is .Some(_) { fail .Config }
+        return HistoryConfig { enabled: false, retention_days: DEFAULT_HISTORY_RETENTION_DAYS }
+    }
+    let enabled = match table.get("enabled") {
+        .Some(toml.Value.Bool { v }) => v,
+        .Some(_) => fail .Config,
+        .None => false,
+    }
+    let retention_days = match table.get("retention_days") {
+        .Some(toml.Value.Int { v }) => v,
+        .Some(_) => fail .Config,
+        .None => DEFAULT_HISTORY_RETENTION_DAYS,
+    }
+    if retention_days < 1 || retention_days > MAX_HISTORY_RETENTION_DAYS { fail .Config }
+    HistoryConfig { enabled, retention_days }
+}
+
+fn load_history_config(config_dir: str) -> HistoryConfig needs { std.sys.Fs } fails { AppError } {
+    let path = std.path.join(config_dir, "config.toml")
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => fail .Config }
+    if !exists { return HistoryConfig { enabled: false, retention_days: DEFAULT_HISTORY_RETENTION_DAYS } }
+    let stat = try { std.sys.Fs.lstat(path)? } catch { _ => fail .Config }
+    if stat.kind != .File { fail .Config }
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, CONFIG_MAX_BYTES)? } catch { _ => fail .Config }
+    let text = try { bytes.to_str()? } catch { _ => fail .Config }
+    parse_history_config(text)?
+}
+
+fn parse_history_limit(text: str) -> u64 fails { AppError } {
+    let parsed = try { std.num.parse_u64(text)? } catch { _ => fail .Usage }
+    if parsed < 1 || parsed > MAX_HISTORY_LIMIT { fail .Usage }
+    parsed
+}
+
+fn history_cutoff_ns(now_ns: i64, retention_days: i64) -> i64 {
+    std.i64.saturating_sub(now_ns, retention_days * NANOSECONDS_PER_DAY)
+}
+
+fn validate_delivery_ids(ids: Vec<i64>) fails { AppError } {
+    if ids.is_empty() || ids.len() > MAX_QUEUE_ITEMS.to_u64() { fail .Usage }
+    for i in 0..ids.len() {
+        if ids[i] <= 0 { fail .Usage }
+        for j in 0..i {
+            if ids[i] == ids[j] { fail .Usage }
+        }
+    }
+}
+
+fn expire_history_sqlite(state_dir: str, now_ns: i64, retention_days: i64) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if retention_days < 1 || retention_days > MAX_HISTORY_RETENTION_DAYS { fail .Config }
+    let lock_path = std.path.join(state_dir, "queue.writer.lock")
+    secure_writer_sentinel(state_dir)?
+    let writer_lock = try { std.sys.Fs.lock_path_within(lock_path, std.time.millis(WRITER_WAIT_MILLISECONDS))? } catch { _ => fail .Storage }
+    defer std.sys.Fs.Lock.release(move writer_lock)
+    secure_database_files(state_dir, true)?
+    let db = make_database(state_dir)?
+    defer bsqlite.Database.close(move db)
+    ensure_schema(mut db)?
+    let cutoff = history_cutoff_ns(now_ns, retention_days)
+    let _ = try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| {
+            tx.exec_params("DELETE FROM spoken_history WHERE completed_ns <= ?", [bsqlite.OwnedVal.Int(cutoff)])?
+        })?
+    } catch { _ => fail .Storage }
+}
+
+fn read_history_sqlite(state_dir: str, now_ns: i64, retention_days: i64, limit: u64) -> Vec<HistoryEntry>
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if limit < 1 || limit > MAX_HISTORY_LIMIT { fail .Usage }
+    if retention_days < 1 || retention_days > MAX_HISTORY_RETENTION_DAYS { fail .Config }
+    let lock_path = std.path.join(state_dir, "queue.writer.lock")
+    secure_writer_sentinel(state_dir)?
+    let writer_lock = try { std.sys.Fs.lock_path_within(lock_path, std.time.millis(WRITER_WAIT_MILLISECONDS))? } catch { _ => fail .Storage }
+    defer std.sys.Fs.Lock.release(move writer_lock)
+    secure_database_files(state_dir, true)?
+    let db = make_database(state_dir)?
+    defer bsqlite.Database.close(move db)
+    ensure_schema(mut db)?
+    let cutoff = history_cutoff_ns(now_ns, retention_days)
+    let rows = try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> bsqlite.RowSet {
+            let _ = tx.exec_params("DELETE FROM spoken_history WHERE completed_ns <= ?", [bsqlite.OwnedVal.Int(cutoff)])?
+            tx.query_params(
+                "SELECT history_id, completed_ns, final_text FROM spoken_history ORDER BY completed_ns DESC, history_id DESC LIMIT ?",
+                [bsqlite.OwnedVal.Int(limit.to_i64())],
+            )?
+        })?
+    } catch { _ => fail .Storage }
+    let entries: Vec<HistoryEntry> = []
+    for row in 0..rows.len() {
+        entries.push(HistoryEntry {
+            history_id: row_integer(rows, row, 0)?,
+            completed_ns: row_integer(rows, row, 1)?,
+            final_text: row_text(rows, row, 2)?,
+        })
+    }
+    entries
+}
+
+fn clear_history_sqlite(state_dir: str) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let lock_path = std.path.join(state_dir, "queue.writer.lock")
+    secure_writer_sentinel(state_dir)?
+    let writer_lock = try { std.sys.Fs.lock_path_within(lock_path, std.time.millis(WRITER_WAIT_MILLISECONDS))? } catch { _ => fail .Storage }
+    defer std.sys.Fs.Lock.release(move writer_lock)
+    secure_database_files(state_dir, true)?
+    let db = make_database(state_dir)?
+    defer bsqlite.Database.close(move db)
+    ensure_schema(mut db)?
+    let _ = try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| {
+            tx.exec("DELETE FROM spoken_history")?
+        })?
+    } catch { _ => fail .Storage }
+}
+
+// Invoke only after successful playback has been confirmed. The final TTS input, completion
+// timestamp and exact queue acknowledgement commit atomically; callers must not log the text.
+fn complete_delivery_sqlite(state_dir: str, final_text: str, ids: Vec<i64>, history_enabled: bool)
+    needs { std.sys.Fs, std.sys.Clock, ClockSource } fails { AppError } {
+    complete_delivery_sqlite_at(state_dir, final_text, ids, history_enabled, ClockSource.wall_ns())?
+}
+
+fn complete_delivery_sqlite_at(state_dir: str, final_text: str, ids: Vec<i64>, history_enabled: bool, completed_ns: i64)
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    validate_delivery_ids(ids)?
+    if final_text.trim().is_empty() { fail .Usage }
+    let lock_path = std.path.join(state_dir, "queue.writer.lock")
+    secure_writer_sentinel(state_dir)?
+    let writer_lock = try { std.sys.Fs.lock_path_within(lock_path, std.time.millis(WRITER_WAIT_MILLISECONDS))? } catch { _ => fail .Storage }
+    defer std.sys.Fs.Lock.release(move writer_lock)
+    secure_database_files(state_dir, false)?
+    let db_path = std.path.join(state_dir, "queue.sqlite")
+    let exists = try { std.sys.Fs.exists(db_path)? } catch { _ => fail .Storage }
+    if !exists { fail .MissingReceipt }
+    let db = make_database(state_dir)?
+    defer bsqlite.Database.close(move db)
+    ensure_schema(mut db)?
+    let placeholders = ""
+    let params: Vec<bsqlite.OwnedVal> = []
+    for i in 0..ids.len() {
+        if i > 0 { placeholders.push(",") }
+        placeholders.push("?")
+        params.push(bsqlite.OwnedVal.Int(ids[i]))
+    }
+    try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| {
+            let present = tx.query_params("SELECT count(*) FROM pending WHERE receipt_id IN (${placeholders})", params.view_of())?
+            if row_integer(present, 0, 0)? != ids.len().to_i64() { fail AppError.MissingReceipt }
+            if history_enabled {
+                let _ = tx.exec_params(
+                    "INSERT INTO spoken_history(completed_ns, final_text) VALUES(?, ?)",
+                    [bsqlite.OwnedVal.Int(completed_ns), bsqlite.OwnedVal.text(final_text)],
+                )?
+            }
+            let deleted = tx.exec_params("DELETE FROM pending WHERE receipt_id IN (${placeholders})", params.view_of())?
+            if deleted != ids.len().to_i64() { fail AppError.Storage }
+        })?
+    } catch {
+        AppError.MissingReceipt => fail .MissingReceipt,
+        _ => fail .Storage,
+    }
+}
+
+fn escape_terminal_controls(text: str) -> str fails { AppError } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop (i: u64 = i) {
+        if i >= text.len() { break }
+        let byte = text.byte(i)
+        if byte < 32u8 || byte == 127u8 {
+            out.push_byte(92u8)
+            out.push_byte(120u8)
+            out.push_byte(hex_digit(byte / 16u8))
+            out.push_byte(hex_digit(byte % 16u8))
+            continue(i + 1)
+        }
+        if byte == 194u8 && i + 1 < text.len() && text.byte(i + 1) >= 128u8 && text.byte(i + 1) <= 159u8 {
+            out.push_str("\\xC2\\x")
+            out.push_byte(hex_digit(text.byte(i + 1) / 16u8))
+            out.push_byte(hex_digit(text.byte(i + 1) % 16u8))
+            continue(i + 2)
+        }
+        if byte == 226u8 && i + 2 < text.len() && text.byte(i + 1) == 128u8 &&
+            (text.byte(i + 2) == 168u8 || text.byte(i + 2) == 169u8) {
+            out.push_str(if text.byte(i + 2) == 168u8 { "\\u{2028}" } else { "\\u{2029}" })
+            continue(i + 3)
+        } else {
+            out.push_byte(byte)
+        }
+        continue(i + 1)
+    }
+    try { out.to_str()? } catch { _ => fail .Storage }
+}
+
+fn hex_digit(value: u8) -> u8 {
+    match value {
+        digit if digit <= 9u8 => 48u8 + digit,
+        digit if digit == 10u8 => 65u8,
+        digit if digit == 11u8 => 66u8,
+        digit if digit == 12u8 => 67u8,
+        digit if digit == 13u8 => 68u8,
+        digit if digit == 14u8 => 69u8,
+        _ => 70u8,
+    }
+}
+
+fn history_timestamp(completed_ns: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: completed_ns })
+}
+
+test "history config defaults disabled and bounds positive retention" {
+    assert parse_history_config("")?.enabled == false
+    assert parse_history_config("")?.retention_days == 30
+    let configured = parse_history_config("[history]\nenabled = true\nretention_days = 36500\n")?
+    assert configured.enabled && configured.retention_days == 36500
+    for text in [
+        "[history]\nenabled = \"yes\"",
+        "[history]\nretention_days = 0",
+        "[history]\nretention_days = 36501",
+        "[history]\nretention_days = 1.5",
+        "history = true",
+    ] {
+        assert (try { parse_history_config(text)? }) is .Err(AppError.Config)
+    }
+}
+
+test "history limits accept only 1 through 100" {
+    assert parse_history_limit("1")? == 1u64
+    assert parse_history_limit("100")? == 100u64
+    for text in ["0", "101", "-1", "1x", ""] {
+        assert (try { parse_history_limit(text)? }) is .Err(AppError.Usage)
+    }
+}
+
+test "fake speaker confirms exact final text and UTC completion atomically with acknowledgement" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, FakeSpeakerCompleted } {
+        ensure_private_dir("/state/say_something")?
+        let receipt = enqueue_sqlite("/state/say_something", "source-only synthetic context", .None, .None, .Some(1))?
+        let final_text = "The exact final, factual TTS recap."
+        let history_config = parse_history_config("[history]\nenabled = true\n")?
+        assert FakeSpeaker.speak(final_text) is PlaybackOutcome.Completed
+        complete_delivery_sqlite_at("/state/say_something", final_text, [receipt].to_vec(), history_config.enabled, 1700000000123456789)?
+        let pending = snapshot_sqlite("/state/say_something", .None)?
+        assert pending.count == 0
+        let entries = read_history_sqlite("/state/say_something", 1700000000123456789, 30, 20)?
+        assert entries.len() == 1
+        assert entries[0].final_text == final_text
+        assert entries[0].completed_ns == 1700000000123456789
+        assert history_timestamp(entries[0].completed_ns).ends_with("Z")
+    }
+}
+
+test "disabled history acknowledges success without writing and failed or cancelled playback does neither" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock } {
+        ensure_private_dir("/state/say_something")?
+        let off_id = enqueue_sqlite("/state/say_something", "pending off", .None, .None, .Some(1))?
+        let final_text = "not retained while disabled"
+        let history_config = parse_history_config("[history]\nenabled = false\n")?
+        let completed = provide { FakeSpeakerCompleted } { FakeSpeaker.speak(final_text) }
+        assert completed is PlaybackOutcome.Completed
+        complete_delivery_sqlite_at("/state/say_something", final_text, [off_id].to_vec(), history_config.enabled, 10)?
+        let entries = read_history_sqlite("/state/say_something", 10, 30, 20)?
+        assert entries.is_empty()
+
+        let failed_id = enqueue_sqlite("/state/say_something", "failed pending", .None, .None, .Some(2))?
+        let failed = provide { FakeSpeakerFailed } { FakeSpeaker.speak("failed") }
+        assert failed is PlaybackOutcome.Failed
+        let cancelled_id = enqueue_sqlite("/state/say_something", "cancelled pending", .None, .None, .Some(3))?
+        let cancelled = provide { FakeSpeakerCancelled } { FakeSpeaker.speak("cancelled") }
+        assert cancelled is PlaybackOutcome.Cancelled
+        let unchanged = snapshot_sqlite("/state/say_something", .None)?
+        assert unchanged.count == 2
+        assert unchanged.receipts[0].receipt_id == failed_id
+        assert unchanged.receipts[1].receipt_id == cancelled_id
+        assert read_history_sqlite("/state/say_something", 20, 30, 20)?.is_empty()
+    }
+}
+
+test "failed acknowledgment transaction rolls back the history insert" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock } {
+        ensure_private_dir("/state/say_something")?
+        let receipt = enqueue_sqlite("/state/say_something", "must remain pending", .None, .None, .Some(1))?
+        let db = make_database("/state/say_something")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TRIGGER refuse_ack BEFORE DELETE ON pending BEGIN SELECT RAISE(ABORT, 'test rollback'); END")?
+        assert (try { complete_delivery_sqlite_at("/state/say_something", "spoken but not committed", [receipt].to_vec(), true, 20)? }) is .Err(AppError.Storage)
+        let entries = read_history_sqlite("/state/say_something", 20, 30, 20)?
+        assert entries.is_empty()
+        let pending = snapshot_sqlite("/state/say_something", .None)?
+        assert pending.count == 1 && pending.receipts[0].receipt_id == receipt
+    }
+}
+
+test "history orders by UTC completion, applies limit, expires at the inclusive boundary and clears only history" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock } {
+        ensure_private_dir("/state/say_something")?
+        let first = enqueue_sqlite("/state/say_something", "queue one", .None, .None, .Some(1))?
+        let second = enqueue_sqlite("/state/say_something", "queue two", .None, .None, .Some(2))?
+        complete_delivery_sqlite_at("/state/say_something", "old boundary", [first].to_vec(), true, 100)?
+        complete_delivery_sqlite_at("/state/say_something", "newer", [second].to_vec(), true, 200)?
+        let pending_id = enqueue_sqlite("/state/say_something", "must survive clear", .None, .None, .Some(3))?
+        let newest = read_history_sqlite("/state/say_something", 200, 1, 1)?
+        assert newest.len() == 1 && newest[0].final_text == "newer"
+        assert newest[0].completed_ns == 200
+        let boundary = read_history_sqlite("/state/say_something", 100 + NANOSECONDS_PER_DAY, 1, 100)?
+        assert boundary.len() == 1 && boundary[0].final_text == "newer"
+        let expired = read_history_sqlite("/state/say_something", 200 + NANOSECONDS_PER_DAY, 1, 100)?
+        assert expired.is_empty()
+        clear_history_sqlite("/state/say_something")?
+        let after_clear = snapshot_sqlite("/state/say_something", .None)?
+        assert after_clear.count == 1 && after_clear.receipts[0].receipt_id == pending_id
+        assert read_history_sqlite("/state/say_something", 1000, 30, 20)?.is_empty()
+    }
+}
+
+test "previous pending-only schema upgrades in place and preserves IDs and order" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock } {
+        ensure_private_dir("/state/say_something")?
+        let db = bsqlite.Database.open_writer("/state/say_something/queue.sqlite", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE pending (receipt_id INTEGER PRIMARY KEY AUTOINCREMENT, received_ns INTEGER NOT NULL, body TEXT NOT NULL, source TEXT, item_key TEXT)")?
+        let _ = db.exec_params("INSERT INTO pending(receipt_id, received_ns, body, source, item_key) VALUES(41, 11, 'legacy one', NULL, NULL)", [])?
+        let _ = db.exec_params("INSERT INTO pending(receipt_id, received_ns, body, source, item_key) VALUES(77, 22, 'legacy two', NULL, NULL)", [])?
+        ensure_schema(mut db)?
+        let upgraded = snapshot_sqlite("/state/say_something", .None)?
+        assert upgraded.count == 2
+        assert upgraded.receipts[0].receipt_id == 41 && upgraded.receipts[1].receipt_id == 77
+        assert upgraded.receipts[0].body == "legacy one" && upgraded.receipts[1].body == "legacy two"
+        assert read_history_sqlite("/state/say_something", 100, 30, 20)?.is_empty()
+    }
+}
+
+test "terminal display escapes control bytes and line separators without changing ordinary Unicode" {
+    assert escape_terminal_controls("line\nnext\t\u{1b}[31m café\u{0085}\u{2028}next")? == "line\\x0Anext\\x09\\x1B[31m café\\xC2\\x85\\u{2028}next"
+}
