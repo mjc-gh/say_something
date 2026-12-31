@@ -154,10 +154,19 @@ speaker start/poll/cancel/reap provider; they do not play audio or access the ne
 policy driver snapshots the queue, preserves the oldest-head monotonic deadline, renders deterministic
 plaintext up to 1,200 bytes, polls presence during playback, cancels and reaps on away/unknown, then
 acknowledges only represented IDs after a completed-and-reaped result. Its test policy uses a 1-second
-poll, at most 8 playback polls / 10 seconds, a 2-second reap bound, and at most 3 retries with 1/2/4
-second backoff. It is **not wired into production**. The production worker remains one-shot blocked;
-there is no real presence adapter, playback child, in-flight audio cancellation, persisted retry state,
-or live-supported delivery. None of the fake results establish those claims.
+poll, at most 8 playback polls / 10 seconds, and at most 3 retries with 1/2/4 second backoff. It is
+**not wired into production**. A macOS-only `MacSaySpeaker` adapter starts
+`/usr/bin/say` directly (no shell, speech text on stdin rather than argv, stdout/stderr suppressed),
+polls its `IoChild`, consumes normal exits, and uses Blood's kill-and-reap abort on cancellation.
+Native tests exercise the process lifecycle with `/bin/cat`, `/usr/bin/grep`, `/bin/sleep`, and a
+missing path; they never invoke `/usr/bin/say`. The fake driver passes a 2-second reap budget, but
+Blood's `IoChild.abort` has no caller-settable timeout. Neither abort completion nor process exit
+proves that audio already buffered by system services becomes silent.
+The package grants `.Process` for this adapter, but the CLI does not provide `MacSaySpeaker`. The
+delivery services default to `SystemWorkerPresence.Unknown` and `SystemDeliveryUnavailable`. The
+production worker remains one-shot blocked; there is no verified presence adapter, live-tested
+audio stop, persisted retry state, or live-supported delivery. None of the fake results establish
+those claims or a cancellation-latency guarantee.
 
 ## 05c personas without changing facts (not connected to delivery)
 

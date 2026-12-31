@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "say_something.main"
     toolchain: "0.0.28"
-    caps: [.Env, .Stdio, .Clock, .Fs, .Random]
+    caps: [.Env, .Stdio, .Clock, .Fs, .Random, .Process]
     deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }, Dep { name: "toml", source: .Blood }]
     ffi: Ffi {
         symbols: ["say_something_openrouter_post", "say_something_anthropic_post"]

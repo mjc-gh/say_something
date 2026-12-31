@@ -33,11 +33,17 @@ enum PlaybackOutcome { Completed, Failed, Cancelled }
 @derive(Copy, Show)
 enum DeliveryCycleResult { Idle, Waiting, PausedAbsent, PlaybackUnavailable, PlaybackFailed, Cancelled, TimedOut, ReapFailed, BriefingTooLarge, Acked, AckFailed, RetryExhausted }
 
-@derive(Copy, Show)
-enum PlaybackStart { Started(u64), Unavailable }
+linear struct PlaybackHandle {
+    child: std.sys.IoChild,
+}
+
+linear enum PlaybackStart { Started(PlaybackHandle), Unavailable }
 
 @derive(Copy, Show)
-enum PlaybackPoll { Running, CompletedAndReaped, FailedAndReaped }
+enum PlaybackPoll { Running, Exited }
+
+@derive(Copy, Show)
+enum PlaybackFinish { Completed, Failed, ReapFailed }
 
 @derive(Copy, Show, std.Eq)
 enum WorkerEvent { Snapshot, Wait, PresenceBefore, Start, PresenceDuring, Poll, Cancel, Reap, Ack, Retry }
@@ -55,70 +61,192 @@ struct WorkerBriefing {
     represented_ids: Vec<i64>,
 }
 
-service DeliverySpeaker {
+service DeliverySpeaker default SystemDeliveryUnavailable {
     fn start(text: str) -> PlaybackStart
-    fn poll(handle: u64, poll_index: u64) -> PlaybackPoll
-    fn cancel(handle: u64)
-    fn reap(handle: u64, timeout_ns: u64) -> bool
+    fn poll(mut handle: PlaybackHandle, poll_index: u64) -> PlaybackPoll fails { AppError }
+    fn reap(move handle: PlaybackHandle) -> PlaybackFinish
+    fn cancel_and_reap(move handle: PlaybackHandle, timeout_ns: u64) -> bool
 }
 
-layer SystemDeliveryUnavailable: DeliverySpeaker {
+layer SystemDeliveryUnavailable: DeliverySpeaker needs { std.sys.Process } {
     fn start(text: str) -> PlaybackStart {
         let _ = text
         PlaybackStart.Unavailable
     }
-    fn poll(handle: u64, poll_index: u64) -> PlaybackPoll {
-        let _ = (handle, poll_index)
-        PlaybackPoll.FailedAndReaped
+    fn poll(mut handle: PlaybackHandle, poll_index: u64) -> PlaybackPoll fails { AppError } {
+        poll_speech_child(mut handle, poll_index)?
     }
-    fn cancel(handle: u64) { let _ = handle }
-    fn reap(handle: u64, timeout_ns: u64) -> bool {
-        let _ = (handle, timeout_ns)
+    fn reap(move handle: PlaybackHandle) -> PlaybackFinish { finish_speech_child(move handle) }
+    fn cancel_and_reap(move handle: PlaybackHandle, timeout_ns: u64) -> bool {
+        cancel_and_verify_dead(move handle, timeout_ns)
+    }
+}
+
+priv fn spawn_speech_process(program: str, args: Vec<str>, text: str) -> PlaybackStart needs { std.sys.Process } {
+    spawn_speech_process_with_stdin(program, args, text, true)
+}
+
+priv fn spawn_speech_process_with_stdin(program: str, args: Vec<str>, text: str, close_after_write: bool)
+    -> PlaybackStart needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    for arg in args.view_of() { std.sys.arg(mut command, arg) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try { std.sys.spawn_io(command, options)? } catch { error => { let _ = error.kind; return .Unavailable } }
+    let write_ok = try { child.write_all(std.bytes.of_str(text).view_of())?; true } catch { error => { let _ = error.kind; false } }
+    if !write_ok {
+        std.sys.IoChild.abort(move child)
+        return .Unavailable
+    }
+    if close_after_write { std.sys.IoChild.close_stdin(mut child) }
+    PlaybackStart.Started(PlaybackHandle { child })
+}
+
+priv fn poll_speech_child(mut handle: PlaybackHandle, poll_index: u64) -> PlaybackPoll fails { AppError } {
+    let _ = poll_index
+    match (try { std.sys.IoChild.try_wait(mut handle.child)? } catch { _ => fail AppError.Storage }) {
+        .Some(_) => PlaybackPoll.Exited,
+        .None => PlaybackPoll.Running,
+    }
+}
+
+priv fn poll_fake_child(mut handle: PlaybackHandle, poll_index: u64) -> PlaybackPoll fails { AppError } {
+    let _ = poll_index
+    match (try { std.sys.IoChild.wait_within(mut handle.child, 250000000u64)? } catch { _ => fail AppError.Storage }) {
+        .Some(_) => PlaybackPoll.Exited,
+        .None => PlaybackPoll.Running,
+    }
+}
+
+priv fn finish_speech_child(move handle: PlaybackHandle) -> PlaybackFinish needs { std.sys.Process } {
+    match move handle {
+        PlaybackHandle { child } => {
+            let exit = try { std.sys.IoChild.close_exit(move child)? } catch { error => { let _ = error.kind; return PlaybackFinish.ReapFailed } }
+            match exit {
+                .Code { code: 0u8 } => PlaybackFinish.Completed,
+                _ => PlaybackFinish.Failed,
+            }
+        },
+    }
+}
+
+priv fn cancel_speech_child(move handle: PlaybackHandle, timeout_ns: u64) -> bool needs { std.sys.Process } {
+    let _ = timeout_ns
+    match move handle {
+        PlaybackHandle { child } => { std.sys.IoChild.abort(move child); true },
+    }
+}
+
+priv fn cancel_and_verify_dead(move handle: PlaybackHandle, timeout_ns: u64) -> bool needs { std.sys.Process } {
+    let pid = std.sys.IoChild.pid(handle.child)
+    let reaped = cancel_speech_child(move handle, timeout_ns)
+    let still_exists = try { std.sys.Process.kill(pid.to_u64(), 0)?; true } catch {
+        std.os.Errno { code } if code == std.os.ESRCH => false,
+        error => { let _ = error.code; true },
+    }
+    reaped && !still_exists
+}
+
+layer MacSaySpeaker: DeliverySpeaker needs { std.sys.Process } {
+    fn start(text: str) -> PlaybackStart {
+        if !(std.os.target() is .MacOs) { return .Unavailable }
+        // The utterance stays on the pipe; main deliberately does not provide this layer yet.
+        spawn_speech_process("/usr/bin/say", ["-f", "-"].to_vec(), text)
+    }
+    fn poll(mut handle: PlaybackHandle, poll_index: u64) -> PlaybackPoll fails { AppError } {
+        poll_speech_child(mut handle, poll_index)?
+    }
+    fn reap(move handle: PlaybackHandle) -> PlaybackFinish {
+        finish_speech_child(move handle)
+    }
+    fn cancel_and_reap(move handle: PlaybackHandle, timeout_ns: u64) -> bool {
+        cancel_and_verify_dead(move handle, timeout_ns)
+    }
+}
+
+layer FakeDeliveryCompleted: DeliverySpeaker needs { std.sys.Process } {
+    fn start(text: str) -> PlaybackStart { spawn_speech_process("/bin/cat", [], text) }
+    fn poll(mut handle: PlaybackHandle, poll_index: u64) -> PlaybackPoll fails { AppError } {
+        poll_fake_child(mut handle, poll_index)?
+    }
+    fn reap(move handle: PlaybackHandle) -> PlaybackFinish { finish_speech_child(move handle) }
+    fn cancel_and_reap(move handle: PlaybackHandle, timeout_ns: u64) -> bool {
+        cancel_and_verify_dead(move handle, timeout_ns)
+    }
+}
+
+layer FakeDeliveryLongEnough: DeliverySpeaker needs { std.sys.Process } {
+    fn start(text: str) -> PlaybackStart { spawn_speech_process_with_stdin("/bin/cat", [], text, false) }
+    fn poll(mut handle: PlaybackHandle, poll_index: u64) -> PlaybackPoll fails { AppError } {
+        if poll_index == 0u64 { return PlaybackPoll.Running }
+        std.sys.IoChild.close_stdin(mut handle.child)
+        poll_fake_child(mut handle, poll_index)?
+    }
+    fn reap(move handle: PlaybackHandle) -> PlaybackFinish { finish_speech_child(move handle) }
+    fn cancel_and_reap(move handle: PlaybackHandle, timeout_ns: u64) -> bool {
+        cancel_and_verify_dead(move handle, timeout_ns)
+    }
+}
+
+layer FakeDeliveryFailed: DeliverySpeaker needs { std.sys.Process } {
+    fn start(text: str) -> PlaybackStart {
+        spawn_speech_process("/usr/bin/grep", ["-q", "pattern-that-will-not-match"].to_vec(), text)
+    }
+    fn poll(mut handle: PlaybackHandle, poll_index: u64) -> PlaybackPoll fails { AppError } {
+        poll_fake_child(mut handle, poll_index)?
+    }
+    fn reap(move handle: PlaybackHandle) -> PlaybackFinish { finish_speech_child(move handle) }
+    fn cancel_and_reap(move handle: PlaybackHandle, timeout_ns: u64) -> bool {
+        cancel_and_verify_dead(move handle, timeout_ns)
+    }
+}
+
+layer FakeDeliveryHangs: DeliverySpeaker needs { std.sys.Process } {
+    fn start(text: str) -> PlaybackStart {
+        spawn_speech_process("/bin/sleep", ["30"].to_vec(), text)
+    }
+    fn poll(mut handle: PlaybackHandle, poll_index: u64) -> PlaybackPoll fails { AppError } {
+        poll_speech_child(mut handle, poll_index)?
+    }
+    fn reap(move handle: PlaybackHandle) -> PlaybackFinish { finish_speech_child(move handle) }
+    fn cancel_and_reap(move handle: PlaybackHandle, timeout_ns: u64) -> bool {
+        cancel_and_verify_dead(move handle, timeout_ns)
+    }
+}
+
+layer FakeDeliveryCannotReap: DeliverySpeaker needs { std.sys.Process } {
+    fn start(text: str) -> PlaybackStart { spawn_speech_process("/bin/sleep", ["30"].to_vec(), text) }
+    fn poll(mut handle: PlaybackHandle, poll_index: u64) -> PlaybackPoll fails { AppError } {
+        poll_speech_child(mut handle, poll_index)?
+    }
+    fn reap(move handle: PlaybackHandle) -> PlaybackFinish { finish_speech_child(move handle) }
+    fn cancel_and_reap(move handle: PlaybackHandle, timeout_ns: u64) -> bool {
+        let _ = cancel_and_verify_dead(move handle, timeout_ns)
         false
     }
 }
 
-layer FakeDeliveryCompleted: DeliverySpeaker {
-    fn start(text: str) -> PlaybackStart { let _ = text; PlaybackStart.Started(71u64) }
-    fn poll(handle: u64, poll_index: u64) -> PlaybackPoll {
-        let _ = handle
-        if poll_index < 2u64 { PlaybackPoll.Running } else { PlaybackPoll.CompletedAndReaped }
+layer FakeDeliveryReapFails: DeliverySpeaker needs { std.sys.Process } {
+    fn start(text: str) -> PlaybackStart { spawn_speech_process("/bin/cat", [], text) }
+    fn poll(mut handle: PlaybackHandle, poll_index: u64) -> PlaybackPoll fails { AppError } {
+        poll_fake_child(mut handle, poll_index)?
     }
-    fn cancel(handle: u64) { let _ = handle }
-    fn reap(handle: u64, timeout_ns: u64) -> bool { let _ = (handle, timeout_ns); true }
+    fn reap(move handle: PlaybackHandle) -> PlaybackFinish {
+        let _ = finish_speech_child(move handle)
+        PlaybackFinish.ReapFailed
+    }
+    fn cancel_and_reap(move handle: PlaybackHandle, timeout_ns: u64) -> bool {
+        cancel_and_verify_dead(move handle, timeout_ns)
+    }
 }
 
-layer FakeDeliveryFailed: DeliverySpeaker {
-    fn start(text: str) -> PlaybackStart { let _ = text; PlaybackStart.Started(72u64) }
-    fn poll(handle: u64, poll_index: u64) -> PlaybackPoll {
-        let _ = (handle, poll_index)
-        PlaybackPoll.FailedAndReaped
-    }
-    fn cancel(handle: u64) { let _ = handle }
-    fn reap(handle: u64, timeout_ns: u64) -> bool { let _ = (handle, timeout_ns); true }
-}
-
-layer FakeDeliveryHangs: DeliverySpeaker {
-    fn start(text: str) -> PlaybackStart { let _ = text; PlaybackStart.Started(73u64) }
-    fn poll(handle: u64, poll_index: u64) -> PlaybackPoll {
-        let _ = (handle, poll_index)
-        PlaybackPoll.Running
-    }
-    fn cancel(handle: u64) { let _ = handle }
-    fn reap(handle: u64, timeout_ns: u64) -> bool { let _ = (handle, timeout_ns); true }
-}
-
-layer FakeDeliveryCannotReap: DeliverySpeaker {
-    fn start(text: str) -> PlaybackStart { let _ = text; PlaybackStart.Started(74u64) }
-    fn poll(handle: u64, poll_index: u64) -> PlaybackPoll {
-        let _ = (handle, poll_index)
-        PlaybackPoll.Running
-    }
-    fn cancel(handle: u64) { let _ = handle }
-    fn reap(handle: u64, timeout_ns: u64) -> bool { let _ = (handle, timeout_ns); false }
-}
-
-service WorkerPresence {
+service WorkerPresence default SystemWorkerPresence {
     fn probe(ordinal: u64) -> PresenceResult
 }
 
@@ -440,11 +568,10 @@ priv fn delivery_report(status: DeliveryCycleResult, move events: Vec<WorkerEven
     WorkerReport { status, events, pending_ids: ids, next_retry_ns: retry_ns, deadline }
 }
 
-priv fn cancel_and_reap(handle: u64, move events: Vec<WorkerEvent>) -> (bool, Vec<WorkerEvent>) needs { DeliverySpeaker } {
+priv fn cancel_and_reap(move handle: PlaybackHandle, move events: Vec<WorkerEvent>) -> (bool, Vec<WorkerEvent>) needs { DeliverySpeaker } {
     events.push(WorkerEvent.Cancel)
-    DeliverySpeaker.cancel(handle)
+    let reaped = DeliverySpeaker.cancel_and_reap(move handle, WORKER_REAP_TIMEOUT_NS)
     events.push(WorkerEvent.Reap)
-    let reaped = DeliverySpeaker.reap(handle, WORKER_REAP_TIMEOUT_NS)
     (reaped, events)
 }
 
@@ -469,17 +596,17 @@ priv fn run_delivery_attempt(
     if !presence_permits_delivery(WorkerPresence.probe(0u64)) {
         return delivery_report(DeliveryCycleResult.PausedAbsent, events, ids, .None, .Some(deadline))
     }
-    // Presence is checked immediately before the only start call.
-    let .Started(handle) = DeliverySpeaker.start(briefing.text) else {
-        events.push(WorkerEvent.Start)
-        return delivery_report(DeliveryCycleResult.PlaybackUnavailable, events, ids, .None, .Some(deadline))
-    }
     events.push(WorkerEvent.Start)
+    // Presence is checked immediately before the only start call.
+    let handle = match move DeliverySpeaker.start(briefing.text) {
+        .Started(child) => child,
+        .Unavailable => return delivery_report(DeliveryCycleResult.PlaybackUnavailable, events, ids, .None, .Some(deadline)),
+    }
     let started_ns = WorkerClock.monotonic_ns(clock_sample_base)
     for poll_index in 0..playback_poll_limit {
         let poll_ns = WorkerClock.monotonic_ns(clock_sample_base + poll_index + 1)
         if poll_ns.saturating_sub(started_ns) >= WORKER_MAX_PLAYBACK_NS {
-            let (reaped, canceled_events) = cancel_and_reap(handle, move events)
+            let (reaped, canceled_events) = cancel_and_reap(move handle, move events)
             return delivery_report(
                 if reaped { DeliveryCycleResult.TimedOut } else { DeliveryCycleResult.ReapFailed },
                 canceled_events, ids, .None, .Some(deadline),
@@ -487,21 +614,31 @@ priv fn run_delivery_attempt(
         }
         events.push(WorkerEvent.PresenceDuring)
         if !presence_permits_delivery(WorkerPresence.probe(poll_index + 1)) {
-            let (reaped, canceled_events) = cancel_and_reap(handle, move events)
+            let (reaped, canceled_events) = cancel_and_reap(move handle, move events)
             return delivery_report(
                 if reaped { DeliveryCycleResult.Cancelled } else { DeliveryCycleResult.ReapFailed },
                 canceled_events, ids, .None, .Some(deadline),
             )
         }
         events.push(WorkerEvent.Poll)
-        match DeliverySpeaker.poll(handle, poll_index) {
+        let poll_result: Option<PlaybackPoll> = try {
+            .Some(DeliverySpeaker.poll(mut handle, poll_index)?)
+        } catch { error => { let _ = error; .None } }
+        let .Some(poll) = poll_result else {
+            let (reaped, canceled_events) = cancel_and_reap(move handle, move events)
+            return delivery_report(
+                if reaped { DeliveryCycleResult.PlaybackFailed } else { DeliveryCycleResult.ReapFailed },
+                canceled_events, ids, .None, .Some(deadline),
+            )
+        }
+        match poll {
             .Running => {
                 let hook_error: Option<AppError> = try {
                     WorkerQueueHook.after_playback_poll(state_dir, poll_index)?
                     .None
                 } catch { error => .Some(error) }
                 if hook_error.is_some() {
-                    let (reaped, canceled_events) = cancel_and_reap(handle, move events)
+                    let (reaped, canceled_events) = cancel_and_reap(move handle, move events)
                     return delivery_report(
                         if reaped { DeliveryCycleResult.PlaybackFailed } else { DeliveryCycleResult.ReapFailed },
                         canceled_events, ids, .None, .Some(deadline),
@@ -509,23 +646,29 @@ priv fn run_delivery_attempt(
                 }
                 WorkerClock.wait_ns(WORKER_POLL_INTERVAL_NS)
             },
-            .FailedAndReaped => return delivery_report(DeliveryCycleResult.PlaybackFailed, events, ids, .None, .Some(deadline)),
-            .CompletedAndReaped => {
-                events.push(WorkerEvent.Ack)
-                let result = try {
-                    QueueStore.complete_delivery(state_dir, briefing.text, briefing.represented_ids, history_config)?
-                } catch {
-                    AppError.Usage | AppError.InvalidUtf8 | AppError.TooLong | AppError.Empty | AppError.Metadata |
-                        AppError.Config | AppError.Full | AppError.Storage | AppError.StdinRead | AppError.MissingReceipt |
-                        AppError.WorkerRunning => return delivery_report(DeliveryCycleResult.AckFailed, events, ids, .None, .Some(deadline)),
+            .Exited => {
+                events.push(WorkerEvent.Reap)
+                match DeliverySpeaker.reap(move handle) {
+                    .ReapFailed => return delivery_report(DeliveryCycleResult.ReapFailed, events, ids, .None, .Some(deadline)),
+                    .Failed => return delivery_report(DeliveryCycleResult.PlaybackFailed, events, ids, .None, .Some(deadline)),
+                    .Completed => {
+                        events.push(WorkerEvent.Ack)
+                        let result = try {
+                            QueueStore.complete_delivery(state_dir, briefing.text, briefing.represented_ids, history_config)?
+                        } catch {
+                            AppError.Usage | AppError.InvalidUtf8 | AppError.TooLong | AppError.Empty | AppError.Metadata |
+                                AppError.Config | AppError.Full | AppError.Storage | AppError.StdinRead | AppError.MissingReceipt |
+                                AppError.WorkerRunning => return delivery_report(DeliveryCycleResult.AckFailed, events, ids, .None, .Some(deadline)),
+                        }
+                        let _ = result
+                        let remaining = QueueStore.snapshot(state_dir, .None)?
+                        return delivery_report(DeliveryCycleResult.Acked, events, worker_pending_ids(remaining), .None, .Some(deadline))
+                    },
                 }
-                let _ = result
-                let remaining = QueueStore.snapshot(state_dir, .None)?
-                return delivery_report(DeliveryCycleResult.Acked, events, worker_pending_ids(remaining), .None, .Some(deadline))
             },
         }
     }
-    let (reaped, canceled_events) = cancel_and_reap(handle, move events)
+    let (reaped, canceled_events) = cancel_and_reap(move handle, move events)
     delivery_report(
         if reaped { DeliveryCycleResult.TimedOut } else { DeliveryCycleResult.ReapFailed },
         canceled_events, ids, .None, .Some(deadline),
@@ -755,7 +898,7 @@ test "disabled history acknowledges success without writing and failed or cancel
 }
 
 test "bounded worker waits from oldest head then starts, polls, reaps and acknowledges in order" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, NoWorkerQueueHook } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, NoWorkerQueueHook } {
         ensure_private_dir("/state/say_something")?
         let first = enqueue_sqlite("/state/say_something", "synthetic first update", .None, .None, .Some(100000000000))?
         let report = run_bounded_worker("/state/say_something", 2000000000u64, parse_history_config("")?, 4u64, 4u64)?
@@ -763,8 +906,8 @@ test "bounded worker waits from oldest head then starts, polls, reaps and acknow
         let .Some(first_deadline) = report.deadline else { fail AppError.Storage }
         assert first_deadline.receipt_id == first && first_deadline.monotonic_due_ns == 2000000000u64
         assert worker_event_count(report.events, .Wait) == 2u64
-        assert worker_event_count(report.events, .PresenceDuring) == 3u64
-        assert worker_event_count(report.events, .Poll) == 3u64
+        assert worker_event_count(report.events, .PresenceDuring) >= 1u64
+        assert worker_event_count(report.events, .Poll) >= 1u64
         let .Some(start) = worker_event_position(report.events, .Start) else { fail AppError.Storage }
         let .Some(first_poll) = worker_event_position(report.events, .Poll) else { fail AppError.Storage }
         let .Some(ack) = worker_event_position(report.events, .Ack) else { fail AppError.Storage }
@@ -779,7 +922,7 @@ test "bounded worker waits from oldest head then starts, polls, reaps and acknow
 }
 
 test "away and unknown before playback never start a child" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeDeliveryCompleted, NoWorkerQueueHook } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, TestClock, SqliteQueue, FakeWorkerClock, FakeDeliveryCompleted, NoWorkerQueueHook } {
         ensure_private_dir("/state/say_something")?
         let _ = enqueue_sqlite("/state/say_something", "synthetic absent update", .None, .None, .Some(98000000000))?
         let away = provide { FakeWorkerAwayBefore } {
@@ -802,7 +945,7 @@ test "away and unknown before playback never start a child" {
 }
 
 test "away or unknown during speech cancels and reaps before any acknowledgement" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeDeliveryHangs, NoWorkerQueueHook } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, TestClock, SqliteQueue, FakeWorkerClock, FakeDeliveryHangs, NoWorkerQueueHook } {
         ensure_private_dir("/state/say_something")?
         let _ = enqueue_sqlite("/state/say_something", "synthetic monitored update", .None, .None, .Some(98000000000))?
         let away = provide { FakeWorkerAwayDuring } {
@@ -829,7 +972,7 @@ test "away or unknown during speech cancels and reaps before any acknowledgement
 }
 
 test "playback failure, reap failure and unsupported backend never acknowledge" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, NoWorkerQueueHook } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, NoWorkerQueueHook } {
         ensure_private_dir("/state/say_something")?
         let _ = enqueue_sqlite("/state/say_something", "synthetic failure update", .None, .None, .Some(98000000000))?
         let failed = provide { FakeDeliveryFailed } {
@@ -855,12 +998,31 @@ test "playback failure, reap failure and unsupported backend never acknowledge" 
         }
         assert unavailable.status is DeliveryCycleResult.PlaybackUnavailable
         assert worker_event_count(unavailable.events, .Ack) == 0u64
+        let failed_reap = provide { FakeDeliveryReapFails } {
+            run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 1u64, 4u64)?
+        }
+        assert failed_reap.status is DeliveryCycleResult.ReapFailed
+        assert worker_event_count(failed_reap.events, .Ack) == 0u64
         assert snapshot_sqlite("/state/say_something", .None)?.count == 1
     }
 }
 
+test "direct speech process adapter treats a missing executable as unavailable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let temp = std.r#test.TempDir.with_prefix("say-something-no-speaker")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let missing = std.path.join(std.r#test.TempDir.path(temp), "not-installed-say")
+        let start = spawn_speech_process(missing, [], "synthetic private fixture")
+        let failed_closed = match move start {
+            .Unavailable => true,
+            .Started(handle) => { let _ = cancel_speech_child(move handle, 0u64); false },
+        }
+        assert failed_closed
+    }
+}
+
 test "failure after start cancels and reaps before return without acknowledging" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryHangs, FakeQueueHookFailure } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryHangs, FakeQueueHookFailure } {
         ensure_private_dir("/state/say_something")?
         let _ = enqueue_sqlite("/state/say_something", "synthetic hook failure", .None, .None, .Some(98000000000))?
         let report = run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 1u64, 4u64)?
@@ -879,7 +1041,7 @@ test "failure after start cancels and reaps before return without acknowledging"
 }
 
 test "arrival during playback survives exact represented-ID acknowledgement" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, FakeLateArrivalHook } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryLongEnough, FakeLateArrivalHook } {
         ensure_private_dir("/state/say_something")?
         let first = enqueue_sqlite("/state/say_something", "synthetic represented update", .None, .None, .Some(98000000000))?
         let report = run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 1u64, 4u64)?
@@ -893,7 +1055,7 @@ test "arrival during playback survives exact represented-ID acknowledgement" {
 }
 
 test "plain-text briefing stops at byte budget without truncating or dropping the head" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, NoWorkerQueueHook } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, NoWorkerQueueHook } {
         ensure_private_dir("/state/say_something")?
         let exact_body = ""
         for _ in 0..1192 { exact_body.push("x") }
@@ -907,7 +1069,7 @@ test "plain-text briefing stops at byte budget without truncating or dropping th
         assert worker_event_count(report.events, .Ack) == 1u64
         assert first < second
     }
-    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, NoWorkerQueueHook } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, NoWorkerQueueHook } {
         ensure_private_dir("/state/oversize/say_something")?
         let too_big = ""
         for _ in 0..1193 { too_big.push("x") }
@@ -920,7 +1082,7 @@ test "plain-text briefing stops at byte budget without truncating or dropping th
 }
 
 test "failed acknowledgement records bounded retry and leaves exact IDs pending" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, NoWorkerQueueHook } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, NoWorkerQueueHook } {
         ensure_private_dir("/state/say_something")?
         let first = enqueue_sqlite("/state/say_something", "synthetic ack failure", .None, .None, .Some(98000000000))?
         let db = make_database("/state/say_something")?
@@ -936,7 +1098,7 @@ test "failed acknowledgement records bounded retry and leaves exact IDs pending"
 }
 
 test "retry attempts are exponentially delayed and bounded" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryFailed, NoWorkerQueueHook } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryFailed, NoWorkerQueueHook } {
         ensure_private_dir("/state/say_something")?
         let _ = enqueue_sqlite("/state/say_something", "synthetic retry fixture", .None, .None, .Some(98000000000))?
         let report = run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 16u64, 4u64)?
@@ -951,7 +1113,7 @@ test "retry attempts are exponentially delayed and bounded" {
 }
 
 test "head timer is anchored once and future dates clamp to one complete window" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, FakeArrivalDuringCollection } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, FakeArrivalDuringCollection } {
         ensure_private_dir("/state/say_something")?
         let first = enqueue_sqlite("/state/say_something", "synthetic oldest head", .None, .None, .Some(100000000000))?
         let report = run_bounded_worker("/state/say_something", 2000000000u64, parse_history_config("")?, 4u64, 4u64)?
@@ -962,7 +1124,7 @@ test "head timer is anchored once and future dates clamp to one complete window"
         let snapshot = snapshot_sqlite("/state/say_something", .None)?
         assert snapshot.count == 0
     }
-    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, NoWorkerQueueHook } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, NoWorkerQueueHook } {
         ensure_private_dir("/state/future/say_something")?
         let first = enqueue_sqlite("/state/future/say_something", "synthetic future head", .None, .None, .Some(900000000000))?
         let report = run_bounded_worker("/state/future/say_something", 2000000000u64, parse_history_config("")?, 4u64, 4u64)?
