@@ -5,6 +5,15 @@ const MAX_HISTORY_RETENTION_DAYS: i64 = 36500
 const DEFAULT_HISTORY_LIMIT: u64 = 20
 const MAX_HISTORY_LIMIT: u64 = 100
 const NANOSECONDS_PER_DAY: i64 = 86400000000000
+const WORKER_BRIEFING_MAX_BYTES: u64 = 1200
+const WORKER_POLL_INTERVAL_NS: u64 = 1000000000
+const WORKER_MAX_POLLS: u64 = 16
+const WORKER_MAX_PLAYBACK_POLLS: u64 = 8
+const WORKER_MAX_PLAYBACK_NS: u64 = 10000000000
+const WORKER_REAP_TIMEOUT_NS: u64 = 2000000000
+const WORKER_MAX_RETRIES: u64 = 3
+const WORKER_RETRY_BASE_NS: u64 = 1000000000
+const WORKER_RETRY_MAX_NS: u64 = 8000000000
 
 @derive(Copy)
 struct HistoryConfig {
@@ -22,56 +31,184 @@ struct HistoryEntry {
 enum PlaybackOutcome { Completed, Failed, Cancelled }
 
 @derive(Copy, Show)
-enum DeliveryCycleResult { NotDue, PausedAbsent, PlaybackFailed, Cancelled, PresenceChanged, BriefingTooLarge, Acked, AckFailed }
+enum DeliveryCycleResult { Idle, Waiting, PausedAbsent, PlaybackUnavailable, PlaybackFailed, Cancelled, TimedOut, ReapFailed, BriefingTooLarge, Acked, AckFailed, RetryExhausted }
 
-struct DeliveryPlaybackReport {
-    outcome: PlaybackOutcome,
-    presence_during: Vec<PresenceResult>,
+@derive(Copy, Show)
+enum PlaybackStart { Started(u64), Unavailable }
+
+@derive(Copy, Show)
+enum PlaybackPoll { Running, CompletedAndReaped, FailedAndReaped }
+
+@derive(Copy, Show, std.Eq)
+enum WorkerEvent { Snapshot, Wait, PresenceBefore, Start, PresenceDuring, Poll, Cancel, Reap, Ack, Retry }
+
+struct WorkerReport {
+    status: DeliveryCycleResult,
+    events: Vec<WorkerEvent>,
+    pending_ids: Vec<i64>,
+    next_retry_ns: Option<u64>,
+    deadline: Option<HeadDeadline>,
+}
+
+struct WorkerBriefing {
+    text: str,
+    represented_ids: Vec<i64>,
 }
 
 service DeliverySpeaker {
-    fn play(text: str) -> DeliveryPlaybackReport
+    fn start(text: str) -> PlaybackStart
+    fn poll(handle: u64, poll_index: u64) -> PlaybackPoll
+    fn cancel(handle: u64)
+    fn reap(handle: u64, timeout_ns: u64) -> bool
 }
 
 layer SystemDeliveryUnavailable: DeliverySpeaker {
-    fn play(text: str) -> DeliveryPlaybackReport {
+    fn start(text: str) -> PlaybackStart {
         let _ = text
-        DeliveryPlaybackReport { outcome: .Failed, presence_during: [] }
+        PlaybackStart.Unavailable
+    }
+    fn poll(handle: u64, poll_index: u64) -> PlaybackPoll {
+        let _ = (handle, poll_index)
+        PlaybackPoll.FailedAndReaped
+    }
+    fn cancel(handle: u64) { let _ = handle }
+    fn reap(handle: u64, timeout_ns: u64) -> bool {
+        let _ = (handle, timeout_ns)
+        false
     }
 }
 
 layer FakeDeliveryCompleted: DeliverySpeaker {
-    fn play(text: str) -> DeliveryPlaybackReport {
-        let _ = text
-        DeliveryPlaybackReport { outcome: .Completed, presence_during: [PresenceResult.Present].to_vec() }
+    fn start(text: str) -> PlaybackStart { let _ = text; PlaybackStart.Started(71u64) }
+    fn poll(handle: u64, poll_index: u64) -> PlaybackPoll {
+        let _ = handle
+        if poll_index < 2u64 { PlaybackPoll.Running } else { PlaybackPoll.CompletedAndReaped }
     }
+    fn cancel(handle: u64) { let _ = handle }
+    fn reap(handle: u64, timeout_ns: u64) -> bool { let _ = (handle, timeout_ns); true }
 }
 
 layer FakeDeliveryFailed: DeliverySpeaker {
-    fn play(text: str) -> DeliveryPlaybackReport {
-        let _ = text
-        DeliveryPlaybackReport { outcome: .Failed, presence_during: [] }
+    fn start(text: str) -> PlaybackStart { let _ = text; PlaybackStart.Started(72u64) }
+    fn poll(handle: u64, poll_index: u64) -> PlaybackPoll {
+        let _ = (handle, poll_index)
+        PlaybackPoll.FailedAndReaped
+    }
+    fn cancel(handle: u64) { let _ = handle }
+    fn reap(handle: u64, timeout_ns: u64) -> bool { let _ = (handle, timeout_ns); true }
+}
+
+layer FakeDeliveryHangs: DeliverySpeaker {
+    fn start(text: str) -> PlaybackStart { let _ = text; PlaybackStart.Started(73u64) }
+    fn poll(handle: u64, poll_index: u64) -> PlaybackPoll {
+        let _ = (handle, poll_index)
+        PlaybackPoll.Running
+    }
+    fn cancel(handle: u64) { let _ = handle }
+    fn reap(handle: u64, timeout_ns: u64) -> bool { let _ = (handle, timeout_ns); true }
+}
+
+layer FakeDeliveryCannotReap: DeliverySpeaker {
+    fn start(text: str) -> PlaybackStart { let _ = text; PlaybackStart.Started(74u64) }
+    fn poll(handle: u64, poll_index: u64) -> PlaybackPoll {
+        let _ = (handle, poll_index)
+        PlaybackPoll.Running
+    }
+    fn cancel(handle: u64) { let _ = handle }
+    fn reap(handle: u64, timeout_ns: u64) -> bool { let _ = (handle, timeout_ns); false }
+}
+
+service WorkerPresence {
+    fn probe(ordinal: u64) -> PresenceResult
+}
+
+layer SystemWorkerPresence: WorkerPresence {
+    fn probe(ordinal: u64) -> PresenceResult { let _ = ordinal; PresenceResult.Unknown }
+}
+
+layer FakeWorkerPresent: WorkerPresence {
+    fn probe(ordinal: u64) -> PresenceResult { let _ = ordinal; PresenceResult.Present }
+}
+
+layer FakeWorkerAwayBefore: WorkerPresence {
+    fn probe(ordinal: u64) -> PresenceResult {
+        if ordinal == 0u64 { PresenceResult.Away } else { PresenceResult.Present }
     }
 }
 
-layer FakeDeliveryCancelled: DeliverySpeaker {
-    fn play(text: str) -> DeliveryPlaybackReport {
-        let _ = text
-        DeliveryPlaybackReport { outcome: .Cancelled, presence_during: [] }
+layer FakeWorkerUnknownBefore: WorkerPresence {
+    fn probe(ordinal: u64) -> PresenceResult {
+        if ordinal == 0u64 { PresenceResult.Unknown } else { PresenceResult.Present }
     }
 }
 
-layer FakeDeliveryAwayDuring: DeliverySpeaker {
-    fn play(text: str) -> DeliveryPlaybackReport {
-        let _ = text
-        DeliveryPlaybackReport { outcome: .Cancelled, presence_during: [PresenceResult.Away].to_vec() }
+layer FakeWorkerAwayDuring: WorkerPresence {
+    fn probe(ordinal: u64) -> PresenceResult {
+        if ordinal < 2u64 { PresenceResult.Present } else { PresenceResult.Away }
     }
 }
 
-layer FakeDeliveryUnknownDuring: DeliverySpeaker {
-    fn play(text: str) -> DeliveryPlaybackReport {
-        let _ = text
-        DeliveryPlaybackReport { outcome: .Cancelled, presence_during: [PresenceResult.Unknown].to_vec() }
+layer FakeWorkerUnknownDuring: WorkerPresence {
+    fn probe(ordinal: u64) -> PresenceResult {
+        if ordinal < 2u64 { PresenceResult.Present } else { PresenceResult.Unknown }
+    }
+}
+
+service WorkerClock {
+    fn wall_ns(sample: u64) -> i64
+    fn monotonic_ns(sample: u64) -> u64
+    fn wait_ns(duration_ns: u64)
+}
+
+layer SystemWorkerClock: WorkerClock needs { ClockSource, std.sys.Clock } {
+    fn wall_ns(sample: u64) -> i64 { let _ = sample; ClockSource.wall_ns() }
+    fn monotonic_ns(sample: u64) -> u64 { let _ = sample; ClockSource.monotonic_ns() }
+    fn wait_ns(duration_ns: u64) { std.sys.Clock.sleep(std.time.nanos(duration_ns)) }
+}
+
+layer FakeWorkerClock: WorkerClock {
+    fn wall_ns(sample: u64) -> i64 { let _ = sample; 100000000000i64 }
+    fn monotonic_ns(sample: u64) -> u64 { sample * 1000000000u64 }
+    fn wait_ns(duration_ns: u64) { let _ = duration_ns }
+}
+
+service WorkerQueueHook {
+    fn after_outer_poll(state_dir: str, poll_index: u64) fails { AppError }
+    fn after_playback_poll(state_dir: str, poll_index: u64) fails { AppError }
+}
+
+layer NoWorkerQueueHook: WorkerQueueHook {
+    fn after_outer_poll(state_dir: str, poll_index: u64) fails { AppError } {
+        let _ = state_dir
+        let _ = poll_index
+    }
+    fn after_playback_poll(state_dir: str, poll_index: u64) fails { AppError } {
+        let _ = state_dir
+        let _ = poll_index
+    }
+}
+
+layer FakeLateArrivalHook: WorkerQueueHook needs { std.sys.Fs, std.sys.Clock, ClockSource } {
+    fn after_outer_poll(state_dir: str, poll_index: u64) fails { AppError } {
+        let _ = state_dir
+        let _ = poll_index
+    }
+    fn after_playback_poll(state_dir: str, poll_index: u64) fails { AppError } {
+        if poll_index == 0u64 {
+            let _ = enqueue_sqlite(state_dir, "synthetic arrival during playback", .None, .None, .Some(100000000001))?
+        }
+    }
+}
+
+layer FakeArrivalDuringCollection: WorkerQueueHook needs { std.sys.Fs, std.sys.Clock, ClockSource } {
+    fn after_outer_poll(state_dir: str, poll_index: u64) fails { AppError } {
+        if poll_index == 0u64 {
+            let _ = enqueue_sqlite(state_dir, "synthetic collection arrival", .None, .None, .Some(100000000001))?
+        }
+    }
+    fn after_playback_poll(state_dir: str, poll_index: u64) fails { AppError } {
+        let _ = state_dir
+        let _ = poll_index
     }
 }
 
@@ -266,56 +403,207 @@ fn complete_delivery_sqlite_at(state_dir: str, final_text: str, ids: Vec<i64>, h
     }
 }
 
-// Commit only the exact represented IDs from the finite snapshot, and only after
-// completion plus a clean presence trace. The production worker stays blocked
-// until it has a verified presence and cancellable speaker provider.
-priv fn finish_delivery_cycle(
+priv fn worker_pending_ids(snapshot: QueueSnapshot) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    for receipt in snapshot.receipts.view_of() { ids.push(receipt.receipt_id) }
+    ids
+}
+
+priv fn build_worker_briefing(snapshot: QueueSnapshot) -> Option<WorkerBriefing> {
+    if snapshot.receipts.is_empty() { return .None }
+    let text = "Update:"
+    let represented_ids: Vec<i64> = []
+    for receipt in snapshot.receipts.view_of() {
+        let candidate = "${text}\n${receipt.body}"
+        if candidate.len() > WORKER_BRIEFING_MAX_BYTES { break }
+        text = candidate
+        represented_ids.push(receipt.receipt_id)
+    }
+    if represented_ids.is_empty() { return .None }
+    .Some(WorkerBriefing { text, represented_ids })
+}
+
+priv fn delivery_report(status: DeliveryCycleResult, move events: Vec<WorkerEvent>, move ids: Vec<i64>,
+    retry_ns: Option<u64>, deadline: Option<HeadDeadline>) -> WorkerReport {
+    WorkerReport { status, events, pending_ids: ids, next_retry_ns: retry_ns, deadline }
+}
+
+priv fn cancel_and_reap(handle: u64, move events: Vec<WorkerEvent>) -> (bool, Vec<WorkerEvent>) needs { DeliverySpeaker } {
+    events.push(WorkerEvent.Cancel)
+    DeliverySpeaker.cancel(handle)
+    events.push(WorkerEvent.Reap)
+    let reaped = DeliverySpeaker.reap(handle, WORKER_REAP_TIMEOUT_NS)
+    (reaped, events)
+}
+
+// One delivery attempt over the caller's immutable cutoff snapshot.
+priv fn run_delivery_attempt(
     state_dir: str,
     snapshot: QueueSnapshot,
     deadline: HeadDeadline,
-    monotonic_now_ns: u64,
-    final_text: str,
-    represented_ids: Vec<i64>,
-    before_playback: PresenceResult,
     history_config: HistoryConfig,
     completed_ns: i64,
-) -> DeliveryCycleResult needs { std.sys.Fs, std.sys.Clock, DeliverySpeaker } {
-    if snapshot.receipts.is_empty() || !deadline_is_due(deadline, monotonic_now_ns) {
-        return DeliveryCycleResult.NotDue
+    playback_poll_limit: u64,
+    clock_sample_base: u64,
+) -> WorkerReport needs {
+    QueueStore, DeliverySpeaker, WorkerPresence, WorkerClock, WorkerQueueHook,
+} fails { AppError } {
+    let events: Vec<WorkerEvent> = [WorkerEvent.Snapshot].to_vec()
+    let ids = worker_pending_ids(snapshot)
+    let .Some(briefing) = build_worker_briefing(snapshot) else {
+        return delivery_report(DeliveryCycleResult.BriefingTooLarge, events, ids, .None, .Some(deadline))
     }
-    if final_text.trim().is_empty() { return DeliveryCycleResult.PlaybackFailed }
-    if final_text.len() > BRIEFING_MAX_SPEECH_BYTES { return DeliveryCycleResult.BriefingTooLarge }
-    let _ = try { validate_delivery_ids(represented_ids)? } catch {
-        AppError.Usage | AppError.InvalidUtf8 | AppError.TooLong | AppError.Empty | AppError.Metadata |
-            AppError.Config | AppError.Full | AppError.Storage | AppError.StdinRead | AppError.MissingReceipt |
-            AppError.WorkerRunning => return DeliveryCycleResult.AckFailed,
+    events.push(WorkerEvent.PresenceBefore)
+    if !presence_permits_delivery(WorkerPresence.probe(0u64)) {
+        return delivery_report(DeliveryCycleResult.PausedAbsent, events, ids, .None, .Some(deadline))
     }
-    for id in represented_ids.view_of() {
-        let found = false
-        for receipt in snapshot.receipts.view_of() {
-            if receipt.receipt_id == id { found = true }
+    // Presence is checked immediately before the only start call.
+    let .Started(handle) = DeliverySpeaker.start(briefing.text) else {
+        events.push(WorkerEvent.Start)
+        return delivery_report(DeliveryCycleResult.PlaybackUnavailable, events, ids, .None, .Some(deadline))
+    }
+    events.push(WorkerEvent.Start)
+    let started_ns = WorkerClock.monotonic_ns(clock_sample_base)
+    for poll_index in 0..playback_poll_limit {
+        let poll_ns = WorkerClock.monotonic_ns(clock_sample_base + poll_index + 1)
+        if poll_ns.saturating_sub(started_ns) >= WORKER_MAX_PLAYBACK_NS {
+            let (reaped, canceled_events) = cancel_and_reap(handle, move events)
+            return delivery_report(
+                if reaped { DeliveryCycleResult.TimedOut } else { DeliveryCycleResult.ReapFailed },
+                canceled_events, ids, .None, .Some(deadline),
+            )
         }
-        if !found { return DeliveryCycleResult.AckFailed }
+        events.push(WorkerEvent.PresenceDuring)
+        if !presence_permits_delivery(WorkerPresence.probe(poll_index + 1)) {
+            let (reaped, canceled_events) = cancel_and_reap(handle, move events)
+            return delivery_report(
+                if reaped { DeliveryCycleResult.Cancelled } else { DeliveryCycleResult.ReapFailed },
+                canceled_events, ids, .None, .Some(deadline),
+            )
+        }
+        events.push(WorkerEvent.Poll)
+        match DeliverySpeaker.poll(handle, poll_index) {
+            .Running => {
+                WorkerQueueHook.after_playback_poll(state_dir, poll_index)?
+                WorkerClock.wait_ns(WORKER_POLL_INTERVAL_NS)
+            },
+            .FailedAndReaped => return delivery_report(DeliveryCycleResult.PlaybackFailed, events, ids, .None, .Some(deadline)),
+            .CompletedAndReaped => {
+                events.push(WorkerEvent.Ack)
+                let result = try {
+                    QueueStore.complete_delivery(state_dir, briefing.text, briefing.represented_ids, history_config)?
+                } catch {
+                    AppError.Usage | AppError.InvalidUtf8 | AppError.TooLong | AppError.Empty | AppError.Metadata |
+                        AppError.Config | AppError.Full | AppError.Storage | AppError.StdinRead | AppError.MissingReceipt |
+                        AppError.WorkerRunning => return delivery_report(DeliveryCycleResult.AckFailed, events, ids, .None, .Some(deadline)),
+                }
+                let _ = result
+                let remaining = QueueStore.snapshot(state_dir, .None)?
+                return delivery_report(DeliveryCycleResult.Acked, events, worker_pending_ids(remaining), .None, .Some(deadline))
+            },
+        }
     }
-    // This is deliberately the final guard before crossing the speaker boundary.
-    if !presence_permits_delivery(before_playback) { return DeliveryCycleResult.PausedAbsent }
-    let report = DeliverySpeaker.play(final_text)
-    for observation in report.presence_during.view_of() {
-        if !presence_permits_delivery(observation) { return DeliveryCycleResult.PresenceChanged }
+    let (reaped, canceled_events) = cancel_and_reap(handle, move events)
+    delivery_report(
+        if reaped { DeliveryCycleResult.TimedOut } else { DeliveryCycleResult.ReapFailed },
+        canceled_events, ids, .None, .Some(deadline),
+    )
+}
+
+priv fn retry_backoff_ns(failure_count: u64) -> u64 {
+    match failure_count {
+        0 => 0u64,
+        1 => WORKER_RETRY_BASE_NS,
+        2 => WORKER_RETRY_BASE_NS * 2u64,
+        3 => WORKER_RETRY_BASE_NS * 4u64,
+        _ => WORKER_RETRY_MAX_NS,
     }
-    match report.outcome {
-        .Failed => return DeliveryCycleResult.PlaybackFailed,
-        .Cancelled => return DeliveryCycleResult.Cancelled,
-        .Completed => {},
+}
+
+priv fn run_bounded_worker(
+    state_dir: str,
+    window_ns: u64,
+    history_config: HistoryConfig,
+    max_outer_polls: u64,
+    max_playback_polls: u64,
+) -> WorkerReport needs {
+    QueueStore, WorkerClock,
+    WorkerPresence, DeliverySpeaker, WorkerQueueHook,
+} fails { AppError } {
+    let outer_limit = if max_outer_polls > WORKER_MAX_POLLS { WORKER_MAX_POLLS } else { max_outer_polls }
+    let playback_limit = if max_playback_polls > WORKER_MAX_PLAYBACK_POLLS { WORKER_MAX_PLAYBACK_POLLS } else { max_playback_polls }
+    if outer_limit == 0u64 || playback_limit == 0u64 {
+        return delivery_report(DeliveryCycleResult.RetryExhausted, [], [], .None, .None)
     }
-    let _ = try {
-        complete_delivery_sqlite_at(state_dir, final_text, represented_ids, history_config.enabled, completed_ns)?
-    } catch {
-        AppError.Usage | AppError.InvalidUtf8 | AppError.TooLong | AppError.Empty | AppError.Metadata |
-            AppError.Config | AppError.Full | AppError.Storage | AppError.StdinRead | AppError.MissingReceipt |
-            AppError.WorkerRunning => return DeliveryCycleResult.AckFailed,
+    let events: Vec<WorkerEvent> = []
+    let prior_deadline: Option<HeadDeadline> = .None
+    let retry_at: Option<u64> = .None
+    let failures: u64 = 0
+    let sample: u64 = 0
+    let latest_ids: Vec<i64> = []
+    let latest_status = DeliveryCycleResult.Waiting
+    for _ in 0..outer_limit {
+        let snapshot = QueueStore.snapshot(state_dir, .None)?
+        events.push(WorkerEvent.Snapshot)
+        latest_ids = worker_pending_ids(snapshot)
+        if snapshot.receipts.is_empty() {
+            return delivery_report(DeliveryCycleResult.Idle, events, [], .None, .None)
+        }
+        let .Some(head_id) = snapshot.head_id else { fail .Storage }
+        let .Some(head_received) = snapshot.head_received_ns else { fail .Storage }
+        let wall = WorkerClock.wall_ns(sample)
+        let now = WorkerClock.monotonic_ns(sample)
+        let deadline = observe_head_deadline(prior_deadline, head_id, head_received, wall, now, window_ns)
+        prior_deadline = .Some(deadline)
+        WorkerQueueHook.after_outer_poll(state_dir, sample)?
+        if !deadline_is_due(deadline, now) {
+            latest_status = DeliveryCycleResult.Waiting
+            events.push(WorkerEvent.Wait)
+            WorkerClock.wait_ns(WORKER_POLL_INTERVAL_NS)
+            sample += 1
+            continue
+        }
+        let .Some(retry_due) = retry_at else {
+            let attempt = run_delivery_attempt(
+                state_dir, snapshot, deadline, history_config, wall, playback_limit, sample + 1,
+            )?
+            for event in attempt.events.view_of() { events.push(event) }
+            latest_ids = attempt.pending_ids
+            latest_status = attempt.status
+            if attempt.status is DeliveryCycleResult.Acked {
+                return delivery_report(attempt.status, events, latest_ids, .None, .Some(deadline))
+            }
+            if attempt.status is DeliveryCycleResult.PlaybackUnavailable | DeliveryCycleResult.BriefingTooLarge |
+                DeliveryCycleResult.ReapFailed {
+                return delivery_report(attempt.status, events, latest_ids, .None, .Some(deadline))
+            }
+            if attempt.status is DeliveryCycleResult.PausedAbsent {
+                events.push(WorkerEvent.Wait)
+                WorkerClock.wait_ns(WORKER_POLL_INTERVAL_NS)
+                sample += 1
+                continue
+            }
+            failures += 1
+            if failures > WORKER_MAX_RETRIES {
+                return delivery_report(DeliveryCycleResult.RetryExhausted, events, latest_ids, .None, .Some(deadline))
+            }
+            retry_at = .Some(now + retry_backoff_ns(failures))
+            events.push(WorkerEvent.Retry)
+            WorkerClock.wait_ns(WORKER_POLL_INTERVAL_NS)
+            sample += playback_limit + 2u64
+            continue
+        }
+        if now < retry_due {
+            latest_status = DeliveryCycleResult.Waiting
+            events.push(WorkerEvent.Wait)
+            WorkerClock.wait_ns(WORKER_POLL_INTERVAL_NS)
+            sample += 1
+            continue
+        }
+        retry_at = .None
+        sample += 1
     }
-    DeliveryCycleResult.Acked
+    delivery_report(latest_status, events, latest_ids, retry_at, prior_deadline)
 }
 
 fn escape_terminal_controls(text: str) -> str fails { AppError } {
@@ -363,6 +651,17 @@ fn hex_digit(value: u8) -> u8 {
 
 fn history_timestamp(completed_ns: i64) -> str {
     std.time.format_rfc3339(std.time.Timestamp { ns: completed_ns })
+}
+
+priv fn worker_event_count(events: Vec<WorkerEvent>, wanted: WorkerEvent) -> u64 {
+    let count: u64 = 0
+    for event in events.view_of() { if event == wanted { count += 1 } }
+    count
+}
+
+priv fn worker_event_position(events: Vec<WorkerEvent>, wanted: WorkerEvent) -> Option<u64> {
+    for i in 0..events.len() { if events[i] == wanted { return .Some(i) } }
+    .None
 }
 
 test "history config defaults disabled and bounds positive retention" {
@@ -433,129 +732,202 @@ test "disabled history acknowledges success without writing and failed or cancel
     }
 }
 
-test "delivery cycle checks due and fresh presence before and during playback" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock } {
+test "bounded worker waits from oldest head then starts, polls, reaps and acknowledges in order" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, NoWorkerQueueHook } {
         ensure_private_dir("/state/say_something")?
-        let first = enqueue_sqlite("/state/say_something", "synthetic first", .None, .None, .Some(1))?
-        let snapshot = snapshot_sqlite("/state/say_something", .None)?
-        let fake_now = ClockSource.monotonic_ns()
-        let deadline = HeadDeadline { receipt_id: first, monotonic_due_ns: fake_now }
-        let history_config = parse_history_config("")?
-        let not_due = provide { FakeDeliveryCompleted } {
-            finish_delivery_cycle(
-                "/state/say_something", snapshot, deadline, fake_now - 1u64, "Resolved: synthetic first.", [first].to_vec(),
-                .Present, history_config, 10,
-            )
+        let first = enqueue_sqlite("/state/say_something", "synthetic first update", .None, .None, .Some(100000000000))?
+        let report = run_bounded_worker("/state/say_something", 2000000000u64, parse_history_config("")?, 4u64, 4u64)?
+        assert report.status is DeliveryCycleResult.Acked
+        let .Some(first_deadline) = report.deadline else { fail AppError.Storage }
+        assert first_deadline.receipt_id == first && first_deadline.monotonic_due_ns == 2000000000u64
+        assert worker_event_count(report.events, .Wait) == 2u64
+        assert worker_event_count(report.events, .PresenceDuring) == 3u64
+        assert worker_event_count(report.events, .Poll) == 3u64
+        let .Some(start) = worker_event_position(report.events, .Start) else { fail AppError.Storage }
+        let .Some(first_poll) = worker_event_position(report.events, .Poll) else { fail AppError.Storage }
+        let .Some(ack) = worker_event_position(report.events, .Ack) else { fail AppError.Storage }
+        assert start < first_poll && first_poll < ack
+        assert report.pending_ids.is_empty()
+        assert worker_event_count(report.events, .Ack) == 1u64
+        assert snapshot_sqlite("/state/say_something", .None)?.count == 0
+        let restarted = run_bounded_worker("/state/say_something", 2000000000u64, parse_history_config("")?, 4u64, 4u64)?
+        assert restarted.status is DeliveryCycleResult.Idle
+        assert worker_event_count(restarted.events, .Ack) == 0u64
+    }
+}
+
+test "away and unknown before playback never start a child" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeDeliveryCompleted, NoWorkerQueueHook } {
+        ensure_private_dir("/state/say_something")?
+        let _ = enqueue_sqlite("/state/say_something", "synthetic absent update", .None, .None, .Some(98000000000))?
+        let away = provide { FakeWorkerAwayBefore } {
+            run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 2u64, 4u64)?
         }
-        assert not_due is DeliveryCycleResult.NotDue
-        let away = provide { FakeDeliveryCompleted } {
-            finish_delivery_cycle(
-                "/state/say_something", snapshot, deadline, fake_now, "Resolved: synthetic first.", [first].to_vec(),
-                .Away, history_config, 10,
-            )
+        assert away.status is DeliveryCycleResult.PausedAbsent
+        assert worker_event_count(away.events, .Start) == 0u64
+        let unknown = provide { FakeWorkerUnknownBefore } {
+            run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 2u64, 4u64)?
         }
-        assert away is DeliveryCycleResult.PausedAbsent
-        let unknown = provide { FakeDeliveryCompleted } {
-            finish_delivery_cycle(
-                "/state/say_something", snapshot, deadline, fake_now, "Resolved: synthetic first.", [first].to_vec(),
-                .Unknown, history_config, 10,
-            )
+        assert unknown.status is DeliveryCycleResult.PausedAbsent
+        assert worker_event_count(unknown.events, .Start) == 0u64
+        let unsupported = provide { SystemWorkerPresence } {
+            run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 1u64, 4u64)?
         }
-        assert unknown is DeliveryCycleResult.PausedAbsent
-        let away_during = provide { FakeDeliveryAwayDuring } {
-            finish_delivery_cycle(
-                "/state/say_something", snapshot, deadline, fake_now, "Resolved: synthetic first.", [first].to_vec(),
-                .Present, history_config, 10,
-            )
+        assert unsupported.status is DeliveryCycleResult.PausedAbsent
+        assert worker_event_count(unsupported.events, .Start) == 0u64
+        assert snapshot_sqlite("/state/say_something", .None)?.count == 1
+    }
+}
+
+test "away or unknown during speech cancels and reaps before any acknowledgement" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeDeliveryHangs, NoWorkerQueueHook } {
+        ensure_private_dir("/state/say_something")?
+        let _ = enqueue_sqlite("/state/say_something", "synthetic monitored update", .None, .None, .Some(98000000000))?
+        let away = provide { FakeWorkerAwayDuring } {
+            run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 1u64, 8u64)?
         }
-        assert away_during is DeliveryCycleResult.PresenceChanged
-        let unknown_during = provide { FakeDeliveryUnknownDuring } {
-            finish_delivery_cycle(
-                "/state/say_something", snapshot, deadline, fake_now, "Resolved: synthetic first.", [first].to_vec(),
-                .Present, history_config, 10,
-            )
+        assert away.status is DeliveryCycleResult.Cancelled
+        assert worker_event_count(away.events, .PresenceDuring) == 2u64
+        assert worker_event_count(away.events, .Cancel) == 1u64
+        assert worker_event_count(away.events, .Reap) == 1u64
+        assert worker_event_count(away.events, .Ack) == 0u64
+        let .Some(cancel) = worker_event_position(away.events, .Cancel) else { fail AppError.Storage }
+        let .Some(reap) = worker_event_position(away.events, .Reap) else { fail AppError.Storage }
+        assert cancel < reap
+        assert snapshot_sqlite("/state/say_something", .None)?.count == 1
+
+        let unknown = provide { FakeWorkerUnknownDuring } {
+            run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 1u64, 8u64)?
         }
-        assert unknown_during is DeliveryCycleResult.PresenceChanged
+        assert unknown.status is DeliveryCycleResult.Cancelled
+        assert worker_event_count(unknown.events, .Cancel) == 1u64
+        assert worker_event_count(unknown.events, .Reap) == 1u64
+        assert worker_event_count(unknown.events, .Ack) == 0u64
+    }
+}
+
+test "playback failure, reap failure and unsupported backend never acknowledge" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, NoWorkerQueueHook } {
+        ensure_private_dir("/state/say_something")?
+        let _ = enqueue_sqlite("/state/say_something", "synthetic failure update", .None, .None, .Some(98000000000))?
         let failed = provide { FakeDeliveryFailed } {
-            finish_delivery_cycle(
-                "/state/say_something", snapshot, deadline, fake_now, "failed synthetic playback", [first].to_vec(),
-                .Present, history_config, 10,
-            )
+            run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 1u64, 4u64)?
         }
-        assert failed is DeliveryCycleResult.PlaybackFailed
-        let cancelled = provide { FakeDeliveryCancelled } {
-            finish_delivery_cycle(
-                "/state/say_something", snapshot, deadline, fake_now, "cancelled synthetic playback", [first].to_vec(),
-                .Present, history_config, 10,
-            )
+        assert failed.status is DeliveryCycleResult.PlaybackFailed
+        assert worker_event_count(failed.events, .Ack) == 0u64
+        let timed_out = provide { FakeDeliveryHangs } {
+            run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 1u64, 3u64)?
         }
-        assert cancelled is DeliveryCycleResult.Cancelled
-        let blank = provide { FakeDeliveryCompleted } {
-            finish_delivery_cycle(
-                "/state/say_something", snapshot, deadline, fake_now, "", [first].to_vec(), .Present,
-                history_config, 10,
-            )
+        assert timed_out.status is DeliveryCycleResult.TimedOut
+        assert worker_event_count(timed_out.events, .Poll) == 3u64
+        assert worker_event_count(timed_out.events, .Cancel) == 1u64
+        assert worker_event_count(timed_out.events, .Reap) == 1u64
+        assert worker_event_count(timed_out.events, .Ack) == 0u64
+        let unreaped = provide { FakeDeliveryCannotReap, FakeWorkerAwayDuring } {
+            run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 1u64, 8u64)?
         }
-        assert blank is DeliveryCycleResult.PlaybackFailed
+        assert unreaped.status is DeliveryCycleResult.ReapFailed
+        assert worker_event_count(unreaped.events, .Ack) == 0u64
         let unavailable = provide { SystemDeliveryUnavailable } {
-            finish_delivery_cycle(
-                "/state/say_something", snapshot, deadline, fake_now, "Resolved: synthetic first.", [first].to_vec(),
-                .Present, history_config, 10,
-            )
+            run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 1u64, 4u64)?
         }
-        assert unavailable is DeliveryCycleResult.PlaybackFailed
-        let still_pending = snapshot_sqlite("/state/say_something", .None)?
-        assert still_pending.count == 1 && still_pending.receipts[0].receipt_id == first
+        assert unavailable.status is DeliveryCycleResult.PlaybackUnavailable
+        assert worker_event_count(unavailable.events, .Ack) == 0u64
+        assert snapshot_sqlite("/state/say_something", .None)?.count == 1
     }
 }
 
-test "completed cycle acknowledges only represented snapshot IDs and preserves late arrivals" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, FakeDeliveryCompleted } {
+test "arrival during playback survives exact represented-ID acknowledgement" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, FakeLateArrivalHook } {
         ensure_private_dir("/state/say_something")?
-        let first = enqueue_sqlite("/state/say_something", "synthetic represented", .None, .None, .Some(1))?
-        let second = enqueue_sqlite("/state/say_something", "synthetic remainder", .None, .None, .Some(2))?
-        let snapshot = snapshot_sqlite("/state/say_something", .None)?
-        let late = enqueue_sqlite("/state/say_something", "synthetic late arrival", .None, .None, .Some(3))?
-        let fake_now = ClockSource.monotonic_ns()
-        let deadline = HeadDeadline { receipt_id: first, monotonic_due_ns: fake_now }
-        let history_config = parse_history_config("")?
-        let final_text = "Resolved: synthetic represented."
-        assert finish_delivery_cycle(
-            "/state/say_something", snapshot, deadline, fake_now, final_text, [first].to_vec(),
-            .Present, history_config, 20,
-        ) is DeliveryCycleResult.Acked
+        let first = enqueue_sqlite("/state/say_something", "synthetic represented update", .None, .None, .Some(98000000000))?
+        let report = run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 1u64, 4u64)?
+        assert report.status is DeliveryCycleResult.Acked
+        assert report.pending_ids.len() == 1
         let remaining = snapshot_sqlite("/state/say_something", .None)?
-        assert remaining.count == 2
-        assert remaining.receipts[0].receipt_id == second
-        assert remaining.receipts[1].receipt_id == late
-        assert remaining.receipts[1].body == "synthetic late arrival"
-        // Replaying a successful acknowledgement cannot delete another pending record.
-        assert finish_delivery_cycle(
-            "/state/say_something", snapshot, deadline, fake_now, final_text, [first].to_vec(),
-            .Present, history_config, 21,
-        ) is DeliveryCycleResult.AckFailed
-        let after_duplicate = snapshot_sqlite("/state/say_something", .None)?
-        assert after_duplicate.count == 2
+        assert remaining.count == 1
+        assert remaining.receipts[0].receipt_id > first
+        assert remaining.receipts[0].body == "synthetic arrival during playback"
     }
 }
 
-test "failed exact-ID acknowledgement leaves other snapshot receipts pending" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, FakeDeliveryCompleted } {
+test "plain-text briefing stops at byte budget without truncating or dropping the head" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, NoWorkerQueueHook } {
         ensure_private_dir("/state/say_something")?
-        let first = enqueue_sqlite("/state/say_something", "synthetic raced receipt", .None, .None, .Some(1))?
-        let survivor = enqueue_sqlite("/state/say_something", "synthetic survivor", .None, .None, .Some(2))?
-        let snapshot = snapshot_sqlite("/state/say_something", .None)?
-        discard_sqlite("/state/say_something", [first].to_vec())?
-        let fake_now = ClockSource.monotonic_ns()
-        let deadline = HeadDeadline { receipt_id: first, monotonic_due_ns: fake_now }
-        let config = parse_history_config("[history]\nenabled = true\n")?
-        assert finish_delivery_cycle(
-            "/state/say_something", snapshot, deadline, fake_now, "synthetic completed recap", [first].to_vec(),
-            .Present, config, 20,
-        ) is DeliveryCycleResult.AckFailed
+        let exact_body = ""
+        for _ in 0..1192 { exact_body.push("x") }
+        let first = enqueue_sqlite("/state/say_something", exact_body, .None, .None, .Some(98000000000))?
+        let second = enqueue_sqlite("/state/say_something", "synthetic remainder", .None, .None, .Some(98000000001))?
+        let report = run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 1u64, 4u64)?
+        assert report.status is DeliveryCycleResult.Acked
+        assert report.pending_ids == [second].to_vec()
         let pending = snapshot_sqlite("/state/say_something", .None)?
-        assert pending.count == 1 && pending.receipts[0].receipt_id == survivor
-        assert read_history_sqlite("/state/say_something", 20, 30, 20)?.is_empty()
+        assert pending.count == 1 && pending.receipts[0].receipt_id == second
+        assert worker_event_count(report.events, .Ack) == 1u64
+        assert first < second
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, NoWorkerQueueHook } {
+        ensure_private_dir("/state/oversize/say_something")?
+        let too_big = ""
+        for _ in 0..1193 { too_big.push("x") }
+        let _ = enqueue_sqlite("/state/oversize/say_something", too_big, .None, .None, .Some(98000000000))?
+        let report = run_bounded_worker("/state/oversize/say_something", 1000000000u64, parse_history_config("")?, 1u64, 4u64)?
+        assert report.status is DeliveryCycleResult.BriefingTooLarge
+        assert worker_event_count(report.events, .Start) == 0u64
+        assert snapshot_sqlite("/state/oversize/say_something", .None)?.count == 1
+    }
+}
+
+test "failed acknowledgement records bounded retry and leaves exact IDs pending" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, NoWorkerQueueHook } {
+        ensure_private_dir("/state/say_something")?
+        let first = enqueue_sqlite("/state/say_something", "synthetic ack failure", .None, .None, .Some(98000000000))?
+        let db = make_database("/state/say_something")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TRIGGER refuse_worker_ack BEFORE DELETE ON pending BEGIN SELECT RAISE(ABORT, 'test rollback'); END")?
+        let report = run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("[history]\nenabled = true\n")?, 1u64, 4u64)?
+        assert report.status is DeliveryCycleResult.AckFailed
+        assert report.pending_ids == [first].to_vec()
+        assert report.next_retry_ns is .Some(1000000000u64)
+        assert snapshot_sqlite("/state/say_something", .None)?.count == 1
+        assert read_history_sqlite("/state/say_something", 100000000000, 30, 20)?.is_empty()
+    }
+}
+
+test "retry attempts are exponentially delayed and bounded" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryFailed, NoWorkerQueueHook } {
+        ensure_private_dir("/state/say_something")?
+        let _ = enqueue_sqlite("/state/say_something", "synthetic retry fixture", .None, .None, .Some(98000000000))?
+        let report = run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 16u64, 4u64)?
+        assert report.status is DeliveryCycleResult.RetryExhausted
+        assert worker_event_count(report.events, .Start) == 4u64
+        assert worker_event_count(report.events, .Retry) == 3u64
+        assert retry_backoff_ns(1) == 1000000000u64
+        assert retry_backoff_ns(2) == 2000000000u64
+        assert retry_backoff_ns(99) == WORKER_RETRY_MAX_NS
+        assert snapshot_sqlite("/state/say_something", .None)?.count == 1
+    }
+}
+
+test "head timer is anchored once and future dates clamp to one complete window" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, FakeArrivalDuringCollection } {
+        ensure_private_dir("/state/say_something")?
+        let first = enqueue_sqlite("/state/say_something", "synthetic oldest head", .None, .None, .Some(100000000000))?
+        let report = run_bounded_worker("/state/say_something", 2000000000u64, parse_history_config("")?, 4u64, 4u64)?
+        assert report.status is DeliveryCycleResult.Acked
+        let .Some(future_deadline) = report.deadline else { fail AppError.Storage }
+        assert future_deadline.receipt_id == first && future_deadline.monotonic_due_ns == 2000000000u64
+        assert worker_event_count(report.events, .Wait) == 2u64
+        let snapshot = snapshot_sqlite("/state/say_something", .None)?
+        assert snapshot.count == 0
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryCompleted, NoWorkerQueueHook } {
+        ensure_private_dir("/state/future/say_something")?
+        let first = enqueue_sqlite("/state/future/say_something", "synthetic future head", .None, .None, .Some(900000000000))?
+        let report = run_bounded_worker("/state/future/say_something", 2000000000u64, parse_history_config("")?, 4u64, 4u64)?
+        assert report.status is DeliveryCycleResult.Acked
+        let .Some(future_deadline) = report.deadline else { fail AppError.Storage }
+        assert future_deadline.receipt_id == first && future_deadline.monotonic_due_ns == 2000000000u64
     }
 }
 

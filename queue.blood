@@ -704,23 +704,69 @@ test "worker singleton identity is independent of caller home and XDG paths" {
         .Some(value) => value,
         .None => fail AppError.Storage,
     }
-    assert worker_lock_path()? == worker_lock_path_for_uid(uid)
-    assert worker_lock_path_for_uid(uid) == "/tmp/say_something-worker-${uid}.lock"
-    assert worker_lock_sentinel_path_for_uid(uid) == "/tmp/.say_something-worker-${uid}.lock.lock"
-    assert worker_lock_path_for_uid(uid) != worker_lock_path_for_uid(uid + 1u32)
+    let home_one = "/synthetic/home-a"
+    let home_two = "/synthetic/home-b"
+    let xdg_one = "/synthetic/xdg-a"
+    let xdg_two = "/synthetic/xdg-b"
+    let environment_one = "${home_one}|${xdg_one}"
+    let environment_two = "${home_two}|${xdg_two}"
+    assert environment_one != environment_two
+    let isolated_root = "/isolated-lock-root"
+    assert worker_lock_path_for(isolated_root, uid) == "/isolated-lock-root/say_something-worker-${uid}/worker.lock"
+    assert worker_lock_path_for(isolated_root, uid) != worker_lock_path_for(isolated_root, uid + 1u32)
+    assert worker_lock_sentinel_path_for(isolated_root, uid) ==
+        "/isolated-lock-root/say_something-worker-${uid}/.worker.lock.lock"
 }
 
-test "worker singleton lock releases cleanly for the next invocation" {
+test "worker lock owner and mode are verified in a temporary isolated directory" {
     if !(std.os.target() is .MacOs | .Linux) { return }
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.FsSys, TestClock, SqliteQueue } {
         let temp = std.r#test.TempDir.with_prefix("say-something-worker-lock")?
         defer std.r#test.TempDir.close_quiet(move temp)
-        let path = std.path.join(std.r#test.TempDir.path(temp), "worker.lock")
-        secure_file_mode("${path}.lock", true)?
-        let held = std.sys.Fs.lock_path_within(path, std.time.millis(1000))?
+        let parent = std.r#test.TempDir.path(temp)
+        let uid = match std.os.current_euid() {
+            .Some(value) => value,
+            .None => fail AppError.Storage,
+        }
+        let directory = ensure_worker_lock_directory(parent, uid)?
+        assert path_owner_uid(directory)? == uid
+        assert (try { ensure_worker_lock_directory(parent, uid + 1u32)? }) is .Err(AppError.Storage)
+        let unsafe_directory = worker_lock_dir_for(parent, uid + 2u32)
+        std.sys.Fs.create_dir_mode(unsafe_directory, 493u32)?
+        assert (try { ensure_worker_lock_directory(parent, uid + 2u32)? }) is .Err(AppError.Storage)
+        let symlink_target = std.path.join(parent, "not-a-lock-directory")
+        std.sys.Fs.create_dir_mode(symlink_target, 448u32)?
+        std.sys.Fs.symlink(symlink_target, worker_lock_dir_for(parent, uid + 3u32))?
+        assert (try { ensure_worker_lock_directory(parent, uid + 3u32)? }) is .Err(AppError.Storage)
+        let held = acquire_worker_lock_at(parent, uid)?
         std.sys.Fs.Lock.release(move held)
-        let reopened = std.sys.Fs.lock_path_within(path, std.time.millis(1000))?
+        let reopened = acquire_worker_lock_at(parent, uid)?
         std.sys.Fs.Lock.release(move reopened)
+        let sentinel = worker_lock_sentinel_path_for(parent, uid)
+        let sentinel_stat = std.sys.Fs.lstat(sentinel)?
+        assert sentinel_stat.kind == .File
+        assert (sentinel_stat.mode.to_u32() & FILE_MODE_MASK) == PRIVATE_FILE_MODE
+        assert path_owner_uid(sentinel)? == uid
+        let state_dir = std.path.join(parent, "state")
+        ensure_private_dir(state_dir)?
+        let first = enqueue_sqlite(state_dir, "synthetic discard one", .None, .None, .Some(1))?
+        let second = enqueue_sqlite(state_dir, "synthetic discard two", .None, .None, .Some(2))?
+        let lock_path = worker_lock_path_for(parent, uid)
+        let blocked = std.sys.Fs.with_lock(sentinel, std.os.FlockMode.Exclusive, || {
+            try {
+                discard_under_worker_lock(state_dir, [first].to_vec(), parent, uid)?
+                false
+            } catch {
+                AppError.WorkerRunning => true,
+                _ => fail AppError.Storage,
+            }
+        })?
+        assert blocked
+        assert snapshot_sqlite(state_dir, .None)?.count == 2
+        assert worker_lock_path_for(parent, uid) == lock_path
+        discard_under_worker_lock(state_dir, [first].to_vec(), parent, uid)?
+        let remaining = snapshot_sqlite(state_dir, .None)?
+        assert remaining.count == 1 && remaining.receipts[0].receipt_id == second
     }
 }
 

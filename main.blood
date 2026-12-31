@@ -115,7 +115,7 @@ fn write_status(snapshot: QueueSnapshot, wall_now_ns: i64, window: i64, show_ids
     let _ = try { std.sys.Stdio.write_out("pending: ${snapshot.count}\nestimated_eligibility_seconds: ${remaining}\n")? } catch { _ => fail .Storage }
 }
 
-fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ClockSource, QueueStore, PresenceService }
+fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, ClockSource, QueueStore, PresenceService }
     fails { AppError } {
     let args = decode_args(std.os.args_bytes())?
     let command = parse_command(args)?
@@ -142,9 +142,9 @@ fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Cloc
             write_block_reason(snapshot, result)?
         }
         .Discard { ids } => {
-            let discard_lock = try_acquire_worker_lock()?
-            defer std.sys.Fs.Lock.release(move discard_lock)
-            QueueStore.discard(state_dir, ids)?
+            let .Some(uid) = std.os.current_euid() else { fail .Storage }
+            if !(std.os.target() is .MacOs | .Linux) { fail .Storage }
+            discard_under_worker_lock(state_dir, ids, "/tmp", uid)?
         }
         .History { limit, clear } => {
             if clear {
@@ -193,37 +193,86 @@ fn write_block_reason(snapshot: QueueSnapshot, presence: PresenceResult) needs {
     } catch { _ => fail .Storage }
 }
 
-fn worker_lock_path_for_uid(uid: u32) -> str {
-    "/tmp/say_something-worker-${uid}.lock"
+fn worker_lock_dir_for(parent: str, uid: u32) -> str {
+    std.path.join(parent, "say_something-worker-${uid}")
 }
 
-fn worker_lock_sentinel_path_for_uid(uid: u32) -> str {
-    "/tmp/.say_something-worker-${uid}.lock.lock"
+fn worker_lock_path_for(parent: str, uid: u32) -> str {
+    std.path.join(worker_lock_dir_for(parent, uid), "worker.lock")
 }
 
-fn worker_lock_path() -> str fails { AppError } {
-    let .Some(uid) = std.os.current_euid() else { fail .Storage }
-    if !(std.os.target() is .MacOs | .Linux) { fail .Storage }
-    worker_lock_path_for_uid(uid)
+fn worker_lock_sentinel_path_for(parent: str, uid: u32) -> str {
+    std.path.join(worker_lock_dir_for(parent, uid), ".worker.lock.lock")
 }
 
-fn acquire_worker_lock() -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
-    let lock_path = worker_lock_path()?
-    let .Some(uid) = std.os.current_euid() else { fail .Storage }
-    let sentinel = worker_lock_sentinel_path_for_uid(uid)
+fn path_owner_uid(path: str) -> u32 needs { std.sys.FsSys } fails { AppError } {
+    let stat = std.sys.CStat { words: [0i64; 18] }
+    let _ = try { std.sys.FsSys.lstat(path, mut stat)? } catch { _ => fail .Storage }
+    std.sys.stat_uid(stat)
+}
+
+fn worker_path_exists(path: str) -> bool needs { std.sys.Fs } fails { AppError } {
+    try { std.sys.Fs.lstat(path)?; true } catch {
+        error => if error.kind is .NotFound { false } else { fail .Storage },
+    }
+}
+
+fn ensure_worker_lock_directory(parent: str, uid: u32) -> str needs { std.sys.Fs, std.sys.FsSys } fails { AppError } {
+    let directory = worker_lock_dir_for(parent, uid)
+    let present = worker_path_exists(directory)?
+    if !present {
+        let _ = try { std.sys.Fs.create_dir_mode(directory, 448u32)? } catch {
+            error => if error.kind is .Exists { () } else { fail .Storage },
+        }
+    }
+    let stat = try { std.sys.Fs.lstat(directory)? } catch { _ => fail .Storage }
+    if stat.kind != .Dir || (stat.mode.to_u32() & FILE_MODE_MASK) != 448u32 || path_owner_uid(directory)? != uid {
+        fail .Storage
+    }
+    directory
+}
+
+fn ensure_worker_lock_sentinel(parent: str, uid: u32) needs { std.sys.Fs, std.sys.FsSys } fails { AppError } {
+    let _ = ensure_worker_lock_directory(parent, uid)?
+    let sentinel = worker_lock_sentinel_path_for(parent, uid)
+    let present = worker_path_exists(sentinel)?
+    if present {
+        let before = try { std.sys.Fs.lstat(sentinel)? } catch { _ => fail .Storage }
+        if before.kind != .File || path_owner_uid(sentinel)? != uid { fail .Storage }
+    }
     secure_file_mode(sentinel, true)?
-    try { std.sys.Fs.lock_path_within(lock_path, std.time.millis(3000))? } catch { _ => fail .Storage }
+    let after = try { std.sys.Fs.lstat(sentinel)? } catch { _ => fail .Storage }
+    if after.kind != .File || (after.mode.to_u32() & FILE_MODE_MASK) != PRIVATE_FILE_MODE ||
+        path_owner_uid(sentinel)? != uid { fail .Storage }
 }
 
-fn try_acquire_worker_lock() -> std.sys.Fs.Lock needs { std.sys.Fs } fails { AppError } {
-    let lock_path = worker_lock_path()?
-    let .Some(uid) = std.os.current_euid() else { fail .Storage }
-    let sentinel = worker_lock_sentinel_path_for_uid(uid)
-    secure_file_mode(sentinel, true)?
-    match (try { std.sys.Fs.try_lock_path(lock_path)? } catch { _ => fail .Storage }) {
+fn acquire_worker_lock_at(parent: str, uid: u32) -> std.sys.Fs.Lock
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { AppError } {
+    let path = worker_lock_path_for(parent, uid)
+    ensure_worker_lock_sentinel(parent, uid)?
+    try { std.sys.Fs.lock_path_within(path, std.time.millis(3000))? } catch { _ => fail .Storage }
+}
+
+fn try_acquire_worker_lock_at(parent: str, uid: u32) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.FsSys } fails { AppError } {
+    let path = worker_lock_path_for(parent, uid)
+    ensure_worker_lock_sentinel(parent, uid)?
+    match (try { std.sys.Fs.try_lock_path(path)? } catch { _ => fail .Storage }) {
         .Some(lock) => lock,
         .None => fail .WorkerRunning,
     }
+}
+
+fn discard_under_worker_lock(state_dir: str, ids: Vec<i64>, parent: str, uid: u32)
+    needs { std.sys.Fs, std.sys.FsSys, QueueStore } fails { AppError } {
+    let lock = try_acquire_worker_lock_at(parent, uid)?
+    defer std.sys.Fs.Lock.release(move lock)
+    QueueStore.discard(state_dir, ids)?
+}
+
+fn acquire_worker_lock() -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { AppError } {
+    let .Some(uid) = std.os.current_euid() else { fail .Storage }
+    if !(std.os.target() is .MacOs | .Linux) { fail .Storage }
+    acquire_worker_lock_at("/tmp", uid)?
 }
 
 fn report_failure(failure: AppError) -> u8 needs { std.sys.Stdio } {
@@ -245,7 +294,7 @@ fn report_failure(failure: AppError) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, SystemClock, SqliteQueue, SystemPresence } {
+    provide { std.sys.Host, std.sys.FsSys, SystemClock, SqliteQueue, SystemPresence } {
         try {
             execute()?
             0
