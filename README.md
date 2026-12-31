@@ -65,8 +65,12 @@ future worker restart can recompute that wait.
 State lives in `$XDG_STATE_HOME/say_something/queue.sqlite` (default
 `~/.local/state/say_something/queue.sqlite`); configuration lives in
 `$XDG_CONFIG_HOME/say_something/config.toml` (default `~/.config/say_something/config.toml`). The
-application creates its own directories with mode `0700`, stores the SQLite file and sidecars
-inside that private directory, and fails closed if the configured state path cannot be opened.
+application creates its own directories with mode `0700`; on POSIX it creates/restricts the main
+database and persistent writer-lock sentinel to `0600`. Existing database, lock, journal, WAL, and
+SHM files are tightened before opening the queue. `bsqlite` derives newly created journal/WAL/SHM
+permissions from the `0600` main database, so they remain owner-only too. All files stay inside
+that private directory, and the application fails closed if the configured state path or file
+permissions cannot be secured.
 There is no shared-temporary-directory fallback. Blood 0.0.28's first-party `bsqlite` 0.1.0 is
 locked in `package.lock`; writes use `BEGIN IMMEDIATE`, rollback-journal mode, `synchronous=FULL`,
 and `fullfsync=ON`. Its writer commit flushes the journal/database and parent directory; an

@@ -12,6 +12,8 @@ const NANOSECONDS_PER_SECOND: u64 = 1000000000
 const NANOSECONDS_PER_MINUTE: u64 = 60000000000
 const WRITER_WAIT_MILLISECONDS: i64 = 3000
 const CONFIG_MAX_BYTES: u64 = 4096
+const PRIVATE_FILE_MODE: u32 = 0o600
+const FILE_MODE_MASK: u32 = 0o777
 
 @derive(Copy, Show)
 enum AppError {
@@ -184,6 +186,47 @@ fn ensure_private_dir(path: str) needs { std.sys.Fs } fails { AppError } {
         ((stat.mode & 63u16) != 0u16 || (stat.mode & 448u16) != 448u16)) { fail .Storage }
 }
 
+fn secure_file_mode(path: str, create_if_missing: bool) needs { std.sys.Fs } fails { AppError } {
+    let how = if create_if_missing { std.sys.OpenHow.ReadWriteCreateNoFollow } else { std.sys.OpenHow.ReadWriteNoFollow }
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, PRIVATE_FILE_MODE)?
+    } catch { _ => fail .Storage }
+    defer std.sys.close_quiet(move fd)
+    let before = try { std.sys.Fs.stat_fd(fd)? } catch { _ => fail .Storage }
+    if before.kind != .File { fail .Storage }
+    // MemFs has no POSIX mode word; real POSIX files are verified after descriptor chmod.
+    if before.mode != 0u16 {
+        let _ = try { std.sys.set_file_mode(fd, PRIVATE_FILE_MODE)? } catch { _ => fail .Storage }
+        let after = try { std.sys.Fs.stat_fd(fd)? } catch { _ => fail .Storage }
+        if (after.mode.to_u32() & FILE_MODE_MASK) != PRIVATE_FILE_MODE { fail .Storage }
+    }
+}
+
+fn secure_existing_file(path: str) needs { std.sys.Fs } fails { AppError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => fail .Storage }
+    if !exists { return }
+    let stat = try { std.sys.Fs.lstat(path)? } catch { _ => fail .Storage }
+    if stat.kind != .File { fail .Storage }
+    secure_file_mode(path, false)?
+}
+
+fn secure_database_files(state_dir: str, create_database: bool) needs { std.sys.Fs } fails { AppError } {
+    let database = std.path.join(state_dir, "queue.sqlite")
+    if create_database {
+        secure_file_mode(database, true)?
+    } else {
+        secure_existing_file(database)?
+    }
+    for suffix in ["-journal", "-wal", "-shm"] {
+        secure_existing_file("$database$suffix")?
+    }
+}
+
+fn secure_writer_sentinel(state_dir: str) needs { std.sys.Fs } fails { AppError } {
+    // Fs.lock_path_within("queue.writer.lock") locks this stable sibling sentinel.
+    secure_file_mode(std.path.join(state_dir, ".queue.writer.lock.lock"), true)?
+}
+
 fn state_directory() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let base = match std.sys.Env.var("XDG_STATE_HOME") {
         .Some(value) if !value.is_empty() => {
@@ -281,8 +324,10 @@ fn enqueue_sqlite(state_dir: str, body: str, source: Option<str>, key: Option<st
     needs { std.sys.Fs, std.sys.Clock, ClockSource } fails { AppError } {
     validate_request(body, source, key)?
     let lock_path = std.path.join(state_dir, "queue.writer.lock")
+    secure_writer_sentinel(state_dir)?
     let writer_lock = try { std.sys.Fs.lock_path_within(lock_path, std.time.millis(WRITER_WAIT_MILLISECONDS))? } catch { _ => fail .Storage }
     defer std.sys.Fs.Lock.release(move writer_lock)
+    secure_database_files(state_dir, true)?
     let db = make_database(state_dir)?
     defer bsqlite.Database.close(move db)
     ensure_schema(mut db)?
@@ -317,16 +362,18 @@ fn enqueue_sqlite(state_dir: str, body: str, source: Option<str>, key: Option<st
 }
 
 fn snapshot_sqlite(state_dir: str, cutoff_id: Option<i64>) -> QueueSnapshot needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
-    let path = std.path.join(state_dir, "queue.sqlite")
-    let exists = try { std.sys.Fs.exists(path)? } catch { _ => fail .Storage }
-    if !exists {
-        return QueueSnapshot { count: 0, total_bytes: 0, head_id: .None, head_received_ns: .None, cutoff_id: .None, receipts: [] }
-    }
+    secure_writer_sentinel(state_dir)?
     let lock_path = std.path.join(state_dir, "queue.writer.lock")
     let reader_lock = try {
         std.sys.Fs.lock_path_within(lock_path, std.time.millis(WRITER_WAIT_MILLISECONDS), .Shared)?
     } catch { _ => fail .Storage }
     defer std.sys.Fs.Lock.release(move reader_lock)
+    secure_database_files(state_dir, false)?
+    let path = std.path.join(state_dir, "queue.sqlite")
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => fail .Storage }
+    if !exists {
+        return QueueSnapshot { count: 0, total_bytes: 0, head_id: .None, head_received_ns: .None, cutoff_id: .None, receipts: [] }
+    }
     let db = try { bsqlite.Database.open(path)? } catch { _ => fail .Storage }
     defer bsqlite.Database.close(move db)
     let rows = match cutoff_id {

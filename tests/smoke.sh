@@ -59,14 +59,23 @@ stat_mode() {
         stat -f '%Lp' "$1"
     fi
 }
+assert_mode() {
+    got=$(stat_mode "$1")
+    [ "$got" = "$2" ] || { echo "smoke: $1 mode is $got, expected $2" >&2; exit 1; }
+}
+assert_existing_sidecars_private() {
+    for suffix in -journal -wal -shm; do
+        if [ -e "$1$suffix" ]; then assert_mode "$1$suffix" 600; fi
+    done
+}
 
 # A fresh state directory is private, empty, and inspectable without printing content.
 "$binary" status >"$tmp/stdout" 2>"$tmp/stderr"
 grep -qx 'pending: 0' "$tmp/stdout"
 grep -qx 'estimated_eligibility_seconds: none' "$tmp/stdout"
 ! grep -q 'private synthetic' "$tmp/stdout" "$tmp/stderr"
-mode=$(stat_mode "$XDG_STATE_HOME/say_something")
-[ "$mode" = 700 ] || { echo "smoke: state directory mode is not private ($mode)" >&2; exit 1; }
+assert_mode "$XDG_STATE_HOME/say_something" 700
+assert_mode "$XDG_STATE_HOME/say_something/.queue.writer.lock.lock" 600
 
 # Missing config defaults to five minutes; status only estimates and never prints the body.
 "$binary" push 'private synthetic default-window' >"$tmp/stdout" 2>"$tmp/stderr"
@@ -99,6 +108,9 @@ assert_quiet
 [ ! -e "$NEVER_SPEAK" ] || { echo "smoke: push/status launched a speech executable" >&2; exit 1; }
 
 db="$XDG_STATE_HOME/say_something/queue.sqlite"
+assert_mode "$db" 600
+assert_mode "$XDG_STATE_HOME/say_something/.queue.writer.lock.lock" 600
+assert_existing_sidecars_private "$db"
 [ "$(sqlite3 "$db" 'SELECT count(*) FROM pending')" -eq 5 ]
 [ "$(sqlite3 "$db" 'SELECT max(length(CAST(body AS BLOB))) FROM pending')" -eq 16384 ]
 [ "$(sqlite3 "$db" 'SELECT count(DISTINCT source || char(0) || item_key) FROM pending')" -eq 1 ]
@@ -144,6 +156,9 @@ done
 ! grep -q 'synthetic concurrent' "$tmp/stdout" "$tmp/stderr"
 [ "$(sqlite3 "$db" 'SELECT count(*) FROM pending')" -eq 17 ]
 [ "$(sqlite3 "$db" 'SELECT count(DISTINCT receipt_id) FROM pending')" -eq 17 ]
+assert_mode "$db" 600
+assert_mode "$XDG_STATE_HOME/say_something/.queue.writer.lock.lock" 600
+assert_existing_sidecars_private "$db"
 [ ! -e "$NEVER_SPEAK" ] || { echo "smoke: a push/status path launched a speech executable" >&2; exit 1; }
 
 # An invalid relative XDG state path fails instead of falling back to shared temp.
@@ -153,11 +168,25 @@ if XDG_STATE_HOME=relative-state "$binary" status >"$tmp/stdout" 2>"$tmp/stderr"
 fi
 grep -q 'private queue state is unavailable' "$tmp/stderr"
 
+# Existing queue and lock files from the previous 0644 behavior are tightened on status.
+legacy_state="$tmp/legacy-state"
+XDG_STATE_HOME="$legacy_state" "$binary" push 'synthetic legacy privacy fixture' >"$tmp/stdout" 2>"$tmp/stderr"
+legacy_dir="$legacy_state/say_something"
+legacy_db="$legacy_dir/queue.sqlite"
+legacy_lock="$legacy_dir/.queue.writer.lock.lock"
+chmod 644 "$legacy_db" "$legacy_lock"
+XDG_STATE_HOME="$legacy_state" "$binary" status >"$tmp/stdout" 2>"$tmp/stderr"
+grep -qx 'pending: 1' "$tmp/stdout"
+assert_mode "$legacy_db" 600
+assert_mode "$legacy_lock" 600
+assert_existing_sidecars_private "$legacy_db"
+
 # Home-based fallback is isolated and local when XDG locations are unset.
 mkdir "$tmp/fallback-home"
 HOME="$tmp/fallback-home" env -u XDG_STATE_HOME -u XDG_CONFIG_HOME "$binary" status >"$tmp/stdout" 2>"$tmp/stderr"
 grep -qx 'pending: 0' "$tmp/stdout"
 [ -d "$tmp/fallback-home/.local/state/say_something" ]
-[ "$(stat_mode "$tmp/fallback-home/.local/state/say_something")" = 700 ]
+assert_mode "$tmp/fallback-home/.local/state/say_something" 700
+assert_mode "$tmp/fallback-home/.local/state/say_something/.queue.writer.lock.lock" 600
 
 echo "durable-batching smoke: passed (independent processes; no audio or network)"
