@@ -11,6 +11,7 @@ const MAX_WINDOW_MINUTES: i64 = 15
 const NANOSECONDS_PER_SECOND: u64 = 1000000000
 const NANOSECONDS_PER_MINUTE: u64 = 60000000000
 const WRITER_WAIT_MILLISECONDS: i64 = 3000
+const DEFAULT_IDLE_THRESHOLD_SECONDS: u64 = 120
 const CONFIG_MAX_BYTES: u64 = 4096
 const PRIVATE_FILE_MODE: u32 = 0o600
 const FILE_MODE_MASK: u32 = 0o777
@@ -26,6 +27,7 @@ enum AppError {
     Full,
     Storage,
     StdinRead,
+    MissingReceipt,
 }
 
 struct QueueReceipt {
@@ -91,6 +93,39 @@ layer MonotonicDeadlinePolicy: DeadlinePolicy needs { ClockSource } {
 service QueueStore {
     fn enqueue(state_dir: str, body: str, source: Option<str>, key: Option<str>) -> i64 fails { AppError }
     fn snapshot(state_dir: str, cutoff_id: Option<i64>) -> QueueSnapshot fails { AppError }
+    fn discard(state_dir: str, ids: Vec<i64>) fails { AppError }
+}
+
+@derive(Copy, Show)
+enum PresenceResult { Present, Away, Unknown }
+
+service PresenceService {
+    fn probe(idle_threshold_seconds: u64) -> PresenceResult
+}
+
+layer SystemPresence: PresenceService {
+    fn probe(idle_threshold_seconds: u64) -> PresenceResult {
+        let _threshold = idle_threshold_seconds
+        PresenceResult.Unknown
+    }
+}
+
+layer FakePresent: PresenceService {
+    fn probe(idle_threshold_seconds: u64) -> PresenceResult {
+        let _threshold = idle_threshold_seconds
+        PresenceResult.Present
+    }
+}
+
+layer FakeAway: PresenceService {
+    fn probe(idle_threshold_seconds: u64) -> PresenceResult {
+        let _threshold = idle_threshold_seconds
+        PresenceResult.Away
+    }
+}
+
+priv fn presence_permits_delivery(result: PresenceResult) -> bool {
+    result is PresenceResult.Present
 }
 
 layer SqliteQueue: QueueStore needs { std.sys.Fs, std.sys.Clock, ClockSource } {
@@ -100,6 +135,10 @@ layer SqliteQueue: QueueStore needs { std.sys.Fs, std.sys.Clock, ClockSource } {
 
     fn snapshot(state_dir: str, cutoff_id: Option<i64>) -> QueueSnapshot fails { AppError } {
         snapshot_sqlite(state_dir, cutoff_id)?
+    }
+
+    fn discard(state_dir: str, ids: Vec<i64>) fails { AppError } {
+        discard_sqlite(state_dir, ids)?
     }
 }
 
@@ -416,6 +455,60 @@ fn snapshot_sqlite(state_dir: str, cutoff_id: Option<i64>) -> QueueSnapshot need
     }
 }
 
+fn discard_sqlite(state_dir: str, ids: Vec<i64>) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if ids.is_empty() { fail .Usage }
+    let lock_path = std.path.join(state_dir, "queue.writer.lock")
+    secure_writer_sentinel(state_dir)?
+    let writer_lock = try { std.sys.Fs.lock_path_within(lock_path, std.time.millis(WRITER_WAIT_MILLISECONDS))? } catch { _ => fail .Storage }
+    defer std.sys.Fs.Lock.release(move writer_lock)
+    secure_database_files(state_dir, false)?
+    let db_path = std.path.join(state_dir, "queue.sqlite")
+    let exists = try { std.sys.Fs.exists(db_path)? } catch { _ => fail .Storage }
+    if !exists { fail .MissingReceipt }
+    let db = make_database(state_dir)?
+    defer bsqlite.Database.close(move db)
+    ensure_schema(mut db)?
+    let placeholders = ""
+    let params: Vec<bsqlite.OwnedVal> = []
+    for i in 0..ids.len() {
+        if i > 0 { placeholders.push(",") }
+        placeholders.push("?")
+        params.push(bsqlite.OwnedVal.Int(ids[i]))
+    }
+    try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| {
+            let query = "SELECT count(*) FROM pending WHERE receipt_id IN (${placeholders})"
+            let rows = tx.query_params(query, params.view_of())?
+            if row_integer(rows, 0, 0)? != ids.len().to_i64() { fail AppError.MissingReceipt }
+            let delete = "DELETE FROM pending WHERE receipt_id IN (${placeholders})"
+            let deleted = tx.exec_params(delete, params.view_of())?
+            if deleted != ids.len().to_i64() { fail AppError.Storage }
+        })?
+    } catch {
+        AppError.MissingReceipt => fail .MissingReceipt,
+        _ => fail .Storage,
+    }
+}
+
+test "presence permits only a verified present result" {
+    provide { FakePresent } {
+        let result = PresenceService.probe(DEFAULT_IDLE_THRESHOLD_SECONDS)
+        assert result is PresenceResult.Present
+        assert presence_permits_delivery(result)
+    }
+    provide { FakeAway } {
+        let result = PresenceService.probe(DEFAULT_IDLE_THRESHOLD_SECONDS)
+        assert result is PresenceResult.Away
+        assert !presence_permits_delivery(result)
+    }
+    provide { SystemPresence } {
+        let result = PresenceService.probe(DEFAULT_IDLE_THRESHOLD_SECONDS)
+        assert result is PresenceResult.Unknown
+        assert !presence_permits_delivery(result)
+    }
+    assert DEFAULT_IDLE_THRESHOLD_SECONDS == 120u64
+}
+
 test "batch config defaults and validates 1 through 15 minutes" {
     assert parse_batch_window("")? == 5
     assert parse_batch_window("batch_window_minutes = 1")? == 1
@@ -566,6 +659,23 @@ test "sqlite queue rejects oversize entries without accepting them" {
         assert (try { enqueue_sqlite("/state/say_something", body, .None, .None, .Some(1))? }) is .Err(AppError.TooLong)
         let snapshot = snapshot_sqlite("/state/say_something", .None)?
         assert snapshot.count == 0
+    }
+}
+
+test "discard validates every exact ID atomically and leaves unrelated receipts intact" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock } {
+        ensure_private_dir("/state/say_something")?
+        let first = enqueue_sqlite("/state/say_something", "synthetic one", .None, .None, .Some(1))?
+        let second = enqueue_sqlite("/state/say_something", "synthetic two", .None, .None, .Some(2))?
+        let third = enqueue_sqlite("/state/say_something", "synthetic three", .None, .None, .Some(3))?
+        assert (try { discard_sqlite("/state/say_something", [first, 99].to_vec())? }) is .Err(AppError.MissingReceipt)
+        let unchanged = snapshot_sqlite("/state/say_something", .None)?
+        assert unchanged.count == 3
+        discard_sqlite("/state/say_something", [first, third].to_vec())?
+        let remaining = snapshot_sqlite("/state/say_something", .None)?
+        assert remaining.count == 1
+        assert remaining.receipts[0].receipt_id == second
+        assert remaining.receipts[0].body == "synthetic two"
     }
 }
 

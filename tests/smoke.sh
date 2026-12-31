@@ -189,4 +189,32 @@ grep -qx 'pending: 0' "$tmp/stdout"
 assert_mode "$tmp/fallback-home/.local/state/say_something" 700
 assert_mode "$tmp/fallback-home/.local/state/say_something/.queue.writer.lock.lock" 600
 
-echo "durable-batching smoke: passed (independent processes; no audio or network)"
+# Worker stays explicitly blocked, uses a private XDG-independent singleton lock, and never speaks.
+"$binary" worker >"$tmp/stdout" 2>"$tmp/stderr"
+grep -qx 'blocked_reason: presence_unsupported,playback_unverified' "$tmp/stdout"
+grep -Eq '^blocked_ids: ([0-9]+,)*[0-9]+$' "$tmp/stdout"
+! grep -q 'private synthetic\|caller' "$tmp/stdout" "$tmp/stderr"
+assert_mode "$HOME/.local/state/say_something" 700
+assert_mode "$HOME/.local/state/say_something/worker.lock.lock" 600
+[ ! -e "$NEVER_SPEAK" ] || { echo "smoke: blocked worker launched speech" >&2; exit 1; }
+
+# ID listing has no receipt content; a failed multi-ID discard is atomic, then an exact discard works.
+first_id=$(sqlite3 "$db" 'SELECT min(receipt_id) FROM pending')
+second_id=$(sqlite3 "$db" 'SELECT min(receipt_id) FROM pending WHERE receipt_id > (SELECT min(receipt_id) FROM pending)')
+ids=$(sqlite3 "$db" 'SELECT group_concat(receipt_id, ",") FROM (SELECT receipt_id FROM pending ORDER BY receipt_id)')
+"$binary" status --ids >"$tmp/stdout" 2>"$tmp/stderr"
+grep -qx "pending_ids: $ids" "$tmp/stdout"
+! grep -q 'private synthetic\|caller' "$tmp/stdout" "$tmp/stderr"
+expect_failure "$binary" discard "$first_id" 999999
+[ "$(status_count)" -eq 17 ]
+! grep -q 'private synthetic' "$tmp/stderr"
+"$binary" discard "$first_id" >"$tmp/stdout" 2>"$tmp/stderr"
+assert_quiet
+[ "$(status_count)" -eq 16 ]
+[ "$(sqlite3 "$db" "SELECT count(*) FROM pending WHERE receipt_id = $second_id")" -eq 1 ]
+"$binary" status >"$tmp/stdout" 2>"$tmp/stderr"
+grep -qx 'blocked_reason: presence_unsupported,playback_unverified' "$tmp/stdout"
+! grep -q 'private synthetic\|caller' "$tmp/stdout" "$tmp/stderr"
+[ ! -e "$NEVER_SPEAK" ] || { echo "smoke: status/discard launched speech" >&2; exit 1; }
+
+echo "presence-gated blocked-mode smoke: passed (no audio or network)"

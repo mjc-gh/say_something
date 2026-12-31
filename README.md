@@ -1,6 +1,6 @@
 # say_something
 
-A Blood CLI for durable batching of context updates. This slice accepts updates into a private local queue and reports batch status; it does not speak, run a worker, or contact a model provider. Start with the [tracer-bullet roadmap](plans/README.md).
+A Blood CLI for durable batching of context updates. It accepts updates into a private local queue and provides a manually invoked, fail-closed worker. Automatic delivery remains blocked until exact desktop presence transitions and cancellable local playback are live-verified. No model provider is contacted. Start with the [tracer-bullet roadmap](plans/README.md).
 
 ## Blood development
 
@@ -56,11 +56,16 @@ batch_window_minutes = 5
 ```
 
 It defaults to 5 minutes and accepts only integers from 1 through 15. The configured interval
-starts with the oldest pending receipt and later pushes do not reset it. `status` prints only the
-pending count and a wall-clock estimate in seconds; it never prints message bodies. A future-dated
-receipt is estimated as no more than one full configured window away. A continuously observing
-worker will use a monotonic deadline after clamping wall age; status is only an estimate, and a
-future worker restart can recompute that wait.
+starts with the oldest pending receipt and later pushes do not reset it. `status` reports the pending
+count, a wall-clock estimate, a content-free block reason and affected receipt IDs; it never prints
+message bodies. `status --ids` lists pending IDs in receipt order without bodies or caller metadata.
+`discard ID...` transactionally removes only selected pending receipts; if any ID is missing or
+duplicated, it removes none. Stop any worker before discarding. The manually invoked `worker` takes
+an OS file lock at `~/.local/state/say_something/worker.lock.lock`, independent of XDG overrides,
+uses the fail-closed presence provider, reports `presence_unsupported,playback_unverified`, and exits
+without speech. This safe blocked mode is intentional: no native presence or playback backend has
+been live-verified. It does not run as a daemon or poll. A future-dated receipt's standalone estimate
+is no more than one full configured window away; a future worker can recompute that wait after restart.
 
 State lives in `$XDG_STATE_HOME/say_something/queue.sqlite` (default
 `~/.local/state/say_something/queue.sqlite`); configuration lives in
@@ -79,6 +84,8 @@ reporting a content-free failure. Receipt content is bound as SQL parameters.
 
 Run deterministic native CLI contention/reopen smoke checks with `tests/smoke.sh build/say_something`
 (the smoke script uses the host `sqlite3` CLI for independent file inspection).
-Automated tests use synthetic content, temporary XDG trees, and fake clocks; they do not play audio
-or access the network. Speech delivery, presence checks, workers, acknowledgements, and model
-summarization remain later slices.
+Automated tests use synthetic content, temporary XDG trees, fake clocks and fake presence results;
+they do not play audio or access the network. Blood 0.0.28 provides child-process abort/reap
+operations, but this implementation has no real speech child/backend and therefore does not attempt
+automatic delivery or claim cancellation behavior. Native presence probes, delivery, acknowledgements,
+and model summarization remain unavailable until their platform checks are completed.

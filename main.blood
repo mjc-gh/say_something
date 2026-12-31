@@ -2,7 +2,9 @@ namespace say_something
 
 enum Command {
     Push { stdin: bool, body: Option<str>, source: Option<str>, key: Option<str> },
-    Status,
+    Status { ids: bool },
+    Worker,
+    Discard { ids: Vec<i64> },
 }
 
 enum InputMode { Unset, Stdin, Text(str) }
@@ -18,7 +20,21 @@ fn decode_args(raw: Vec<std.bytes.Bytes>) -> Vec<str> fails { AppError } {
 }
 
 fn parse_command(args: Vec<str>) -> Command fails { AppError } {
-    if args.len() == 1 && args[0] == "status" { return Command.Status }
+    if args.len() > 0 && args[0] == "status" {
+        if args.len() == 1 { return Command.Status { ids: false } }
+        if args.len() == 2 && args[1] == "--ids" { return Command.Status { ids: true } }
+        fail .Usage
+    }
+    if args.len() == 1 && args[0] == "worker" { return Command.Worker }
+    if args.len() >= 2 && args[0] == "discard" {
+        let ids: Vec<i64> = []
+        for i in 1..args.len() {
+            let id = try { std.num.parse_i64(args[i])? } catch { _ => fail .Usage }
+            if id <= 0 || ids.contains(id) { fail .Usage }
+            ids.push(id)
+        }
+        return Command.Discard { ids }
+    }
     if args.len() == 0 || args[0] != "push" { fail .Usage }
     let mode: InputMode = InputMode.Unset
     let source: Option<str> = .None
@@ -71,7 +87,16 @@ fn read_stdin() -> str needs { std.sys.Stdio } fails { AppError } {
     try { bytes.to_str()? } catch { _ => fail .InvalidUtf8 }
 }
 
-fn write_status(snapshot: QueueSnapshot, wall_now_ns: i64, window: i64) needs { std.sys.Stdio } fails { AppError } {
+fn write_status(snapshot: QueueSnapshot, wall_now_ns: i64, window: i64, show_ids: bool) needs { std.sys.Stdio } fails { AppError } {
+    if show_ids {
+        let ids = ""
+        for i in 0..snapshot.receipts.len() {
+            if i > 0 { ids.push(",") }
+            ids.push(std.text.show(snapshot.receipts[i].receipt_id))
+        }
+        let _ = try { std.sys.Stdio.write_out("pending_ids: ${ids}\n")? } catch { _ => fail .Storage }
+        return
+    }
     if snapshot.count == 0 {
         let _ = try { std.sys.Stdio.write_out("pending: 0\nestimated_eligibility_seconds: none\n")? } catch { _ => fail .Storage }
         return
@@ -81,7 +106,7 @@ fn write_status(snapshot: QueueSnapshot, wall_now_ns: i64, window: i64) needs { 
     let _ = try { std.sys.Stdio.write_out("pending: ${snapshot.count}\nestimated_eligibility_seconds: ${remaining}\n")? } catch { _ => fail .Storage }
 }
 
-fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ClockSource, QueueStore }
+fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ClockSource, QueueStore, PresenceService }
     fails { AppError } {
     let args = decode_args(std.os.args_bytes())?
     let command = parse_command(args)?
@@ -89,9 +114,23 @@ fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ClockSource, QueueS
     let window = load_batch_window(config_dir)?
     let state_dir = state_directory()?
     match command {
-        .Status => {
+        .Status { ids } => {
             let snapshot = QueueStore.snapshot(state_dir, .None)?
-            write_status(snapshot, ClockSource.wall_ns(), window)?
+            write_status(snapshot, ClockSource.wall_ns(), window, ids)?
+            if !ids { write_block_reason(snapshot, PresenceService.probe(DEFAULT_IDLE_THRESHOLD_SECONDS))? }
+        }
+        .Worker => {
+            let worker_lock = acquire_worker_lock()?
+            defer std.sys.Fs.Lock.release(move worker_lock)
+            let snapshot = QueueStore.snapshot(state_dir, .None)?
+            let result = PresenceService.probe(DEFAULT_IDLE_THRESHOLD_SECONDS)
+            // Native probes and playback are deliberately unsupported until live acceptance.
+            // The worker cannot reach the speaker on this build, even if the provider changes.
+            let _ = result
+            write_block_reason(snapshot, result)?
+        }
+        .Discard { ids } => {
+            QueueStore.discard(state_dir, ids)?
         }
         .Push { stdin, body, source, key } => {
             let text = if stdin {
@@ -108,9 +147,38 @@ fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ClockSource, QueueS
     }
 }
 
+fn write_block_reason(snapshot: QueueSnapshot, presence: PresenceResult) needs { std.sys.Stdio } fails { AppError } {
+    let ids = ""
+    for i in 0..snapshot.receipts.len() {
+        if i > 0 { ids.push(",") }
+        ids.push(std.text.show(snapshot.receipts[i].receipt_id))
+    }
+    let reason = if presence_permits_delivery(presence) {
+        "playback_unverified"
+    } else {
+        "presence_unsupported,playback_unverified"
+    }
+    let _ = try {
+        std.sys.Stdio.write_out("blocked_reason: ${reason}\nblocked_ids: ${ids}\n")?
+    } catch { _ => fail .Storage }
+}
+
+fn acquire_worker_lock() -> std.sys.Fs.Lock needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let home = match std.sys.Env.var("HOME") {
+        .Some(value) if !value.is_empty() && value.starts_with("/") => value,
+        _ => fail .Storage,
+    }
+    let path = std.path.join(std.path.join(home, ".local/state"), "say_something")
+    ensure_private_dir(path)?
+    let lock_path = std.path.join(path, "worker.lock")
+    let sentinel = "${lock_path}.lock"
+    secure_file_mode(sentinel, true)?
+    try { std.sys.Fs.lock_path_within(lock_path, std.time.millis(3000))? } catch { _ => fail .Storage }
+}
+
 fn report_failure(failure: AppError) -> u8 needs { std.sys.Stdio } {
     let message = match failure {
-        AppError.Usage => "usage: say_something push [--stdin | --] [--source SOURCE --key KEY] TEXT | say_something status\n",
+        AppError.Usage => "usage: say_something push [--stdin | --] [--source SOURCE --key KEY] TEXT | status [--ids] | worker | discard ID...\n",
         AppError.InvalidUtf8 => "say_something: input must be valid UTF-8\n",
         AppError.TooLong => "say_something: input exceeds the 16384-byte or metadata limit\n",
         AppError.Empty => "say_something: input must contain non-whitespace text\n",
@@ -119,13 +187,14 @@ fn report_failure(failure: AppError) -> u8 needs { std.sys.Stdio } {
         AppError.Full => "say_something: durable queue is full; no update was accepted\n",
         AppError.Storage => "say_something: private queue state is unavailable or could not be committed\n",
         AppError.StdinRead => "say_something: could not read standard input\n",
+        AppError.MissingReceipt => "say_something: one or more receipt IDs are not pending; nothing was discarded\n",
     }
     std.sys.Stdio.eprintln(message)
     1
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, SystemClock, SqliteQueue } {
+    provide { std.sys.Host, SystemClock, SqliteQueue, SystemPresence } {
         try {
             execute()?
             0
@@ -145,7 +214,16 @@ test "push parses stdin and status and rejects conflicting forms" {
     let stdin_args: Vec<str> = ["push", "--stdin", "--source", "ci", "--key", "main"].to_vec()
     assert parse_command(stdin_args)? is Command.Push { stdin: true, body: .None, .. }
     let status_args: Vec<str> = ["status"].to_vec()
-    assert parse_command(status_args)? is Command.Status
+    assert parse_command(status_args)? is Command.Status { ids: false }
+    let status_ids: Vec<str> = ["status", "--ids"].to_vec()
+    assert parse_command(status_ids)? is Command.Status { ids: true }
+    let discard: Vec<str> = ["discard", "1", "2"].to_vec()
+    let Command.Discard { ids } = parse_command(discard)? else { fail AppError.Usage }
+    assert ids == [1i64, 2i64].to_vec()
+    let duplicate: Vec<str> = ["discard", "1", "1"].to_vec()
+    assert (try { parse_command(duplicate)? }) is .Err(AppError.Usage)
+    let worker: Vec<str> = ["worker"].to_vec()
+    assert parse_command(worker)? is Command.Worker
     let conflict: Vec<str> = ["push", "--stdin", "text"].to_vec()
     assert (try { parse_command(conflict)? }) is .Err(AppError.Usage)
     let missing_pair: Vec<str> = ["push", "--source", "ci", "text"].to_vec()
