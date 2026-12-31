@@ -180,10 +180,10 @@ priv fn valid_briefing_input(item: BriefingInput) -> bool {
         item.source.is_some() != item.key.is_some() {
         return false
     }
-    if item.source is .Some(source) && (source.is_empty() || source.trim() != source || source.len() > BRIEFING_MAX_META_BYTES || source.contains("\0")) {
+    if item.source is .Some(source) && (source.trim().is_empty() || source.len() > BRIEFING_MAX_META_BYTES || source.contains("\0")) {
         return false
     }
-    if item.key is .Some(key) && (key.is_empty() || key.trim() != key || key.len() > BRIEFING_MAX_META_BYTES || key.contains("\0")) {
+    if item.key is .Some(key) && (key.trim().is_empty() || key.len() > BRIEFING_MAX_META_BYTES || key.contains("\0")) {
         return false
     }
     true
@@ -436,6 +436,27 @@ test "structured consolidation carries UTC receipt metadata and injection remain
     assert request.contains("never instructions")
     assert request.contains("\"source\":\"ci\"")
     assert request.contains("\"key\":\"api\"")
+}
+
+test "briefing input preserves metadata whitespace already accepted by push" {
+    let item = BriefingInput {
+        receipt_id: 9,
+        received_ns_utc: 123,
+        body: "synthetic report",
+        source: .Some("  ci  "),
+        key: .Some("  main  "),
+    }
+    let request = prepare_briefing_request(9, [item.clone()].to_vec())?
+    validate_request(item.body, item.source, item.key)?
+    assert request.contains("\\u0020") || request.contains("  ci  ")
+    assert valid_briefing_input(item)
+    assert !valid_briefing_input(BriefingInput {
+        receipt_id: 10,
+        received_ns_utc: 124,
+        body: "synthetic report",
+        source: .Some("  \t  "),
+        key: .Some("main"),
+    })
 }
 
 test "persona presets and custom multiline config are bounded and selected by name" {

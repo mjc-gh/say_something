@@ -82,12 +82,16 @@ starts with the oldest pending receipt and later pushes do not reset it. `status
 count, a wall-clock estimate, a content-free block reason and affected receipt IDs; it never prints
 message bodies. `status --ids` lists pending IDs in receipt order without bodies or caller metadata.
 `discard ID...` transactionally removes only selected pending receipts; if any ID is missing or
-duplicated, it removes none. Stop any worker before discarding. The manually invoked `worker` takes
-an OS file lock at `~/.local/state/say_something/worker.lock.lock`, independent of XDG overrides,
-uses the fail-closed presence provider, reports `presence_unsupported,playback_unverified`, and exits
-without speech. This safe blocked mode is intentional: no native presence or playback backend has
-been live-verified. It does not run as a daemon or poll. A future-dated receipt's standalone estimate
-is no more than one full configured window away; a future worker can recompute that wait after restart.
+duplicated, it removes none. It takes the same per-effective-UID singleton lock as `worker`; if that
+lock is held, discard reports that the worker must be stopped and changes nothing. The worker lock is
+at `/tmp/say_something-worker-UID.lock` (with the OS lock sentinel at
+`/tmp/.say_something-worker-UID.lock.lock`), independent of
+`HOME` and XDG overrides. The manually invoked `worker` uses the fail-closed presence provider,
+reports `presence_unsupported,playback_unverified`, and exits without speech. This safe blocked mode
+is intentional: no native presence or playback backend has been live-verified. It does not yet run a
+poll loop or connect the deterministic delivery-cycle coordinator to production playback. A
+future-dated receipt's standalone estimate is no more than one full configured window away; a future
+worker can recompute that wait after restart.
 
 State lives in `$XDG_STATE_HOME/say_something/queue.sqlite` (default
 `~/.local/state/say_something/queue.sqlite`); configuration lives in
@@ -137,11 +141,15 @@ the pending batch can replay.
 
 Run deterministic native CLI contention/reopen smoke checks with `tests/smoke.sh build/say_something`
 (the smoke script uses the host `sqlite3` CLI for independent file inspection).
-Automated tests use synthetic content, temporary XDG trees, fake clocks and fake presence results;
-they do not play audio or access the network. Blood 0.0.28 provides child-process abort/reap
-operations, but this implementation has no real speech child/backend and therefore does not attempt
-automatic delivery or claim cancellation behavior. Native presence probes, delivery, acknowledgements,
-and model summarization remain unavailable until their platform checks are completed.
+Automated tests use synthetic content, temporary XDG trees, fake clocks, fake presence traces and fake
+speaker outcomes; they do not play audio or access the network. The delivery-cycle coordinator
+deterministically checks due state, presence before/during playback, bounded final text, exact IDs in
+the finite snapshot, completion outcome and transactional acknowledgement. It is exercised with
+SQLite and doubles but is deliberately not wired into the production worker. Blood 0.0.28 provides
+child-process abort/reap operations, but this implementation has no real speech child/backend and
+therefore does not attempt automatic delivery or claim cancellation behavior. Native presence probes,
+production polling, delivery, acknowledgements and model summarization remain unavailable until their
+platform checks are completed.
 
 ## 05c personas without changing facts (not connected to delivery)
 

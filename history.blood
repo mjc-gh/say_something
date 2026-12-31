@@ -21,6 +21,60 @@ struct HistoryEntry {
 @derive(Copy)
 enum PlaybackOutcome { Completed, Failed, Cancelled }
 
+@derive(Copy, Show)
+enum DeliveryCycleResult { NotDue, PausedAbsent, PlaybackFailed, Cancelled, PresenceChanged, BriefingTooLarge, Acked, AckFailed }
+
+struct DeliveryPlaybackReport {
+    outcome: PlaybackOutcome,
+    presence_during: Vec<PresenceResult>,
+}
+
+service DeliverySpeaker {
+    fn play(text: str) -> DeliveryPlaybackReport
+}
+
+layer SystemDeliveryUnavailable: DeliverySpeaker {
+    fn play(text: str) -> DeliveryPlaybackReport {
+        let _ = text
+        DeliveryPlaybackReport { outcome: .Failed, presence_during: [] }
+    }
+}
+
+layer FakeDeliveryCompleted: DeliverySpeaker {
+    fn play(text: str) -> DeliveryPlaybackReport {
+        let _ = text
+        DeliveryPlaybackReport { outcome: .Completed, presence_during: [PresenceResult.Present].to_vec() }
+    }
+}
+
+layer FakeDeliveryFailed: DeliverySpeaker {
+    fn play(text: str) -> DeliveryPlaybackReport {
+        let _ = text
+        DeliveryPlaybackReport { outcome: .Failed, presence_during: [] }
+    }
+}
+
+layer FakeDeliveryCancelled: DeliverySpeaker {
+    fn play(text: str) -> DeliveryPlaybackReport {
+        let _ = text
+        DeliveryPlaybackReport { outcome: .Cancelled, presence_during: [] }
+    }
+}
+
+layer FakeDeliveryAwayDuring: DeliverySpeaker {
+    fn play(text: str) -> DeliveryPlaybackReport {
+        let _ = text
+        DeliveryPlaybackReport { outcome: .Cancelled, presence_during: [PresenceResult.Away].to_vec() }
+    }
+}
+
+layer FakeDeliveryUnknownDuring: DeliverySpeaker {
+    fn play(text: str) -> DeliveryPlaybackReport {
+        let _ = text
+        DeliveryPlaybackReport { outcome: .Cancelled, presence_during: [PresenceResult.Unknown].to_vec() }
+    }
+}
+
 service FakeSpeaker {
     fn speak(text: str) -> PlaybackOutcome
 }
@@ -212,6 +266,58 @@ fn complete_delivery_sqlite_at(state_dir: str, final_text: str, ids: Vec<i64>, h
     }
 }
 
+// Commit only the exact represented IDs from the finite snapshot, and only after
+// completion plus a clean presence trace. The production worker stays blocked
+// until it has a verified presence and cancellable speaker provider.
+priv fn finish_delivery_cycle(
+    state_dir: str,
+    snapshot: QueueSnapshot,
+    deadline: HeadDeadline,
+    monotonic_now_ns: u64,
+    final_text: str,
+    represented_ids: Vec<i64>,
+    before_playback: PresenceResult,
+    history_config: HistoryConfig,
+    completed_ns: i64,
+) -> DeliveryCycleResult needs { std.sys.Fs, std.sys.Clock, DeliverySpeaker } {
+    if snapshot.receipts.is_empty() || !deadline_is_due(deadline, monotonic_now_ns) {
+        return DeliveryCycleResult.NotDue
+    }
+    if final_text.trim().is_empty() { return DeliveryCycleResult.PlaybackFailed }
+    if final_text.len() > BRIEFING_MAX_SPEECH_BYTES { return DeliveryCycleResult.BriefingTooLarge }
+    let _ = try { validate_delivery_ids(represented_ids)? } catch {
+        AppError.Usage | AppError.InvalidUtf8 | AppError.TooLong | AppError.Empty | AppError.Metadata |
+            AppError.Config | AppError.Full | AppError.Storage | AppError.StdinRead | AppError.MissingReceipt |
+            AppError.WorkerRunning => return DeliveryCycleResult.AckFailed,
+    }
+    for id in represented_ids.view_of() {
+        let found = false
+        for receipt in snapshot.receipts.view_of() {
+            if receipt.receipt_id == id { found = true }
+        }
+        if !found { return DeliveryCycleResult.AckFailed }
+    }
+    // This is deliberately the final guard before crossing the speaker boundary.
+    if !presence_permits_delivery(before_playback) { return DeliveryCycleResult.PausedAbsent }
+    let report = DeliverySpeaker.play(final_text)
+    for observation in report.presence_during.view_of() {
+        if !presence_permits_delivery(observation) { return DeliveryCycleResult.PresenceChanged }
+    }
+    match report.outcome {
+        .Failed => return DeliveryCycleResult.PlaybackFailed,
+        .Cancelled => return DeliveryCycleResult.Cancelled,
+        .Completed => {},
+    }
+    let _ = try {
+        complete_delivery_sqlite_at(state_dir, final_text, represented_ids, history_config.enabled, completed_ns)?
+    } catch {
+        AppError.Usage | AppError.InvalidUtf8 | AppError.TooLong | AppError.Empty | AppError.Metadata |
+            AppError.Config | AppError.Full | AppError.Storage | AppError.StdinRead | AppError.MissingReceipt |
+            AppError.WorkerRunning => return DeliveryCycleResult.AckFailed,
+    }
+    DeliveryCycleResult.Acked
+}
+
 fn escape_terminal_controls(text: str) -> str fails { AppError } {
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -323,6 +429,132 @@ test "disabled history acknowledges success without writing and failed or cancel
         assert unchanged.count == 2
         assert unchanged.receipts[0].receipt_id == failed_id
         assert unchanged.receipts[1].receipt_id == cancelled_id
+        assert read_history_sqlite("/state/say_something", 20, 30, 20)?.is_empty()
+    }
+}
+
+test "delivery cycle checks due and fresh presence before and during playback" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock } {
+        ensure_private_dir("/state/say_something")?
+        let first = enqueue_sqlite("/state/say_something", "synthetic first", .None, .None, .Some(1))?
+        let snapshot = snapshot_sqlite("/state/say_something", .None)?
+        let fake_now = ClockSource.monotonic_ns()
+        let deadline = HeadDeadline { receipt_id: first, monotonic_due_ns: fake_now }
+        let history_config = parse_history_config("")?
+        let not_due = provide { FakeDeliveryCompleted } {
+            finish_delivery_cycle(
+                "/state/say_something", snapshot, deadline, fake_now - 1u64, "Resolved: synthetic first.", [first].to_vec(),
+                .Present, history_config, 10,
+            )
+        }
+        assert not_due is DeliveryCycleResult.NotDue
+        let away = provide { FakeDeliveryCompleted } {
+            finish_delivery_cycle(
+                "/state/say_something", snapshot, deadline, fake_now, "Resolved: synthetic first.", [first].to_vec(),
+                .Away, history_config, 10,
+            )
+        }
+        assert away is DeliveryCycleResult.PausedAbsent
+        let unknown = provide { FakeDeliveryCompleted } {
+            finish_delivery_cycle(
+                "/state/say_something", snapshot, deadline, fake_now, "Resolved: synthetic first.", [first].to_vec(),
+                .Unknown, history_config, 10,
+            )
+        }
+        assert unknown is DeliveryCycleResult.PausedAbsent
+        let away_during = provide { FakeDeliveryAwayDuring } {
+            finish_delivery_cycle(
+                "/state/say_something", snapshot, deadline, fake_now, "Resolved: synthetic first.", [first].to_vec(),
+                .Present, history_config, 10,
+            )
+        }
+        assert away_during is DeliveryCycleResult.PresenceChanged
+        let unknown_during = provide { FakeDeliveryUnknownDuring } {
+            finish_delivery_cycle(
+                "/state/say_something", snapshot, deadline, fake_now, "Resolved: synthetic first.", [first].to_vec(),
+                .Present, history_config, 10,
+            )
+        }
+        assert unknown_during is DeliveryCycleResult.PresenceChanged
+        let failed = provide { FakeDeliveryFailed } {
+            finish_delivery_cycle(
+                "/state/say_something", snapshot, deadline, fake_now, "failed synthetic playback", [first].to_vec(),
+                .Present, history_config, 10,
+            )
+        }
+        assert failed is DeliveryCycleResult.PlaybackFailed
+        let cancelled = provide { FakeDeliveryCancelled } {
+            finish_delivery_cycle(
+                "/state/say_something", snapshot, deadline, fake_now, "cancelled synthetic playback", [first].to_vec(),
+                .Present, history_config, 10,
+            )
+        }
+        assert cancelled is DeliveryCycleResult.Cancelled
+        let blank = provide { FakeDeliveryCompleted } {
+            finish_delivery_cycle(
+                "/state/say_something", snapshot, deadline, fake_now, "", [first].to_vec(), .Present,
+                history_config, 10,
+            )
+        }
+        assert blank is DeliveryCycleResult.PlaybackFailed
+        let unavailable = provide { SystemDeliveryUnavailable } {
+            finish_delivery_cycle(
+                "/state/say_something", snapshot, deadline, fake_now, "Resolved: synthetic first.", [first].to_vec(),
+                .Present, history_config, 10,
+            )
+        }
+        assert unavailable is DeliveryCycleResult.PlaybackFailed
+        let still_pending = snapshot_sqlite("/state/say_something", .None)?
+        assert still_pending.count == 1 && still_pending.receipts[0].receipt_id == first
+    }
+}
+
+test "completed cycle acknowledges only represented snapshot IDs and preserves late arrivals" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, FakeDeliveryCompleted } {
+        ensure_private_dir("/state/say_something")?
+        let first = enqueue_sqlite("/state/say_something", "synthetic represented", .None, .None, .Some(1))?
+        let second = enqueue_sqlite("/state/say_something", "synthetic remainder", .None, .None, .Some(2))?
+        let snapshot = snapshot_sqlite("/state/say_something", .None)?
+        let late = enqueue_sqlite("/state/say_something", "synthetic late arrival", .None, .None, .Some(3))?
+        let fake_now = ClockSource.monotonic_ns()
+        let deadline = HeadDeadline { receipt_id: first, monotonic_due_ns: fake_now }
+        let history_config = parse_history_config("")?
+        let final_text = "Resolved: synthetic represented."
+        assert finish_delivery_cycle(
+            "/state/say_something", snapshot, deadline, fake_now, final_text, [first].to_vec(),
+            .Present, history_config, 20,
+        ) is DeliveryCycleResult.Acked
+        let remaining = snapshot_sqlite("/state/say_something", .None)?
+        assert remaining.count == 2
+        assert remaining.receipts[0].receipt_id == second
+        assert remaining.receipts[1].receipt_id == late
+        assert remaining.receipts[1].body == "synthetic late arrival"
+        // Replaying a successful acknowledgement cannot delete another pending record.
+        assert finish_delivery_cycle(
+            "/state/say_something", snapshot, deadline, fake_now, final_text, [first].to_vec(),
+            .Present, history_config, 21,
+        ) is DeliveryCycleResult.AckFailed
+        let after_duplicate = snapshot_sqlite("/state/say_something", .None)?
+        assert after_duplicate.count == 2
+    }
+}
+
+test "failed exact-ID acknowledgement leaves other snapshot receipts pending" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, FakeDeliveryCompleted } {
+        ensure_private_dir("/state/say_something")?
+        let first = enqueue_sqlite("/state/say_something", "synthetic raced receipt", .None, .None, .Some(1))?
+        let survivor = enqueue_sqlite("/state/say_something", "synthetic survivor", .None, .None, .Some(2))?
+        let snapshot = snapshot_sqlite("/state/say_something", .None)?
+        discard_sqlite("/state/say_something", [first].to_vec())?
+        let fake_now = ClockSource.monotonic_ns()
+        let deadline = HeadDeadline { receipt_id: first, monotonic_due_ns: fake_now }
+        let config = parse_history_config("[history]\nenabled = true\n")?
+        assert finish_delivery_cycle(
+            "/state/say_something", snapshot, deadline, fake_now, "synthetic completed recap", [first].to_vec(),
+            .Present, config, 20,
+        ) is DeliveryCycleResult.AckFailed
+        let pending = snapshot_sqlite("/state/say_something", .None)?
+        assert pending.count == 1 && pending.receipts[0].receipt_id == survivor
         assert read_history_sqlite("/state/say_something", 20, 30, 20)?.is_empty()
     }
 }

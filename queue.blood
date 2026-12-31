@@ -28,6 +28,7 @@ enum AppError {
     Storage,
     StdinRead,
     MissingReceipt,
+    WorkerRunning,
 }
 
 struct QueueReceipt {
@@ -695,6 +696,31 @@ test "discard validates every exact ID atomically and leaves unrelated receipts 
         assert remaining.count == 1
         assert remaining.receipts[0].receipt_id == second
         assert remaining.receipts[0].body == "synthetic two"
+    }
+}
+
+test "worker singleton identity is independent of caller home and XDG paths" {
+    let uid = match std.os.current_euid() {
+        .Some(value) => value,
+        .None => fail AppError.Storage,
+    }
+    assert worker_lock_path()? == worker_lock_path_for_uid(uid)
+    assert worker_lock_path_for_uid(uid) == "/tmp/say_something-worker-${uid}.lock"
+    assert worker_lock_sentinel_path_for_uid(uid) == "/tmp/.say_something-worker-${uid}.lock.lock"
+    assert worker_lock_path_for_uid(uid) != worker_lock_path_for_uid(uid + 1u32)
+}
+
+test "worker singleton lock releases cleanly for the next invocation" {
+    if !(std.os.target() is .MacOs | .Linux) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("say-something-worker-lock")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = std.path.join(std.r#test.TempDir.path(temp), "worker.lock")
+        secure_file_mode("${path}.lock", true)?
+        let held = std.sys.Fs.lock_path_within(path, std.time.millis(1000))?
+        std.sys.Fs.Lock.release(move held)
+        let reopened = std.sys.Fs.lock_path_within(path, std.time.millis(1000))?
+        std.sys.Fs.Lock.release(move reopened)
     }
 }
 
