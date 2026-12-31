@@ -1,6 +1,6 @@
 # say_something
 
-A Blood CLI for batching updates into short, locally spoken briefings when the desktop user is present. The current development slice offers immediate local speech; durable batching, presence checks, and summarization belong to later slices. Start with the [tracer-bullet roadmap](plans/README.md).
+A Blood CLI for durable batching of context updates. This slice accepts updates into a private local queue and reports batch status; it does not speak, run a worker, or contact a model provider. Start with the [tracer-bullet roadmap](plans/README.md).
 
 ## Blood development
 
@@ -21,7 +21,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 ```
 
-From the repository root (no application dependencies to fetch yet):
+From the repository root (the pinned first-party `bsqlite` and `toml` packages are locked):
 
 ```sh
 export BLOOD_OFFLINE=1
@@ -31,27 +31,50 @@ blood test
 mkdir -p build
 blood build -o build/say_something
 ./build/say_something push "your build passed"
+./build/say_something status
 ```
 
-To speak one short message locally during development:
+`push` stores one update durably and returns quietly; it never launches TTS. For example:
 
 ```sh
 blood run -- push "your build passed"
 printf '%s\n' "a message from standard input" | build/say_something push --stdin
+build/say_something push --source ci --key main-linux "the test suite passed"
+build/say_something status
 ```
 
-Messages are limited to **16,384 UTF-8 bytes** in either input form. This direct `push` path
-speaks immediately without presence detection; do not install it as an unattended notification
-service.
+Messages are limited to **16,384 UTF-8 bytes**. `--source` and `--key` must be supplied together
+and are each limited to 128 UTF-8 bytes. The complete queue is bounded to 1,000 receipts and 1 MiB
+of body plus metadata; a full queue or failed commit is an error, never a successful drop. The pair
+is stored as metadata and does not deduplicate messages. IDs are assigned by the database in the
+write transaction, and receipt timestamps are UTC Unix nanoseconds.
 
-The macOS adapter invokes the built-in `say` command, which uses the selected system voice. On
-Linux, install Speech Dispatcher plus a configured synthesis module and its voice. For
-Debian/Ubuntu, the `speech-dispatcher` package and a module such as `espeak-ng` are common
-starting points. Make sure `spd-say` can speak from your desktop session. `spd-say` depends on a
-running local Speech Dispatcher service and a usable output module. The application does not start
-or configure that service for you. Actual audio playback has not yet been live-verified on this
-checkout. Linux desktop/session/backend combinations still need live verification; these setup
-notes are not a support claim.
+The batch window is read from `config.toml` under the user's config directory:
 
-See [slice 01](plans/01-local-speech.md) for the deliberately narrow scope, test strategy, and
-live acceptance checks. Automated checks use fake executables and never play audio.
+```toml
+batch_window_minutes = 5
+```
+
+It defaults to 5 minutes and accepts only integers from 1 through 15. The configured interval
+starts with the oldest pending receipt and later pushes do not reset it. `status` prints only the
+pending count and a wall-clock estimate in seconds; it never prints message bodies. A future-dated
+receipt is estimated as no more than one full configured window away. A continuously observing
+worker will use a monotonic deadline after clamping wall age; status is only an estimate, and a
+future worker restart can recompute that wait.
+
+State lives in `$XDG_STATE_HOME/say_something/queue.sqlite` (default
+`~/.local/state/say_something/queue.sqlite`); configuration lives in
+`$XDG_CONFIG_HOME/say_something/config.toml` (default `~/.config/say_something/config.toml`). The
+application creates its own directories with mode `0700`, stores the SQLite file and sidecars
+inside that private directory, and fails closed if the configured state path cannot be opened.
+There is no shared-temporary-directory fallback. Blood 0.0.28's first-party `bsqlite` 0.1.0 is
+locked in `package.lock`; writes use `BEGIN IMMEDIATE`, rollback-journal mode, `synchronous=FULL`,
+and `fullfsync=ON`. Its writer commit flushes the journal/database and parent directory; an
+additional per-queue lock serializes producers and snapshots, waiting at most three seconds before
+reporting a content-free failure. Receipt content is bound as SQL parameters.
+
+Run deterministic native CLI contention/reopen smoke checks with `tests/smoke.sh build/say_something`
+(the smoke script uses the host `sqlite3` CLI for independent file inspection).
+Automated tests use synthetic content, temporary XDG trees, and fake clocks; they do not play audio
+or access the network. Speech delivery, presence checks, workers, acknowledgements, and model
+summarization remain later slices.

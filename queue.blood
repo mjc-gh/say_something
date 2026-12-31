@@ -1,0 +1,515 @@
+namespace say_something
+
+const MAX_TEXT_BYTES: u64 = 16384
+const MAX_META_BYTES: u64 = 128
+const MAX_ENTRY_BYTES: u64 = 16640
+const MAX_QUEUE_ITEMS: i64 = 1000
+const MAX_QUEUE_BYTES: i64 = 1048576
+const DEFAULT_WINDOW_MINUTES: i64 = 5
+const MIN_WINDOW_MINUTES: i64 = 1
+const MAX_WINDOW_MINUTES: i64 = 15
+const NANOSECONDS_PER_SECOND: u64 = 1000000000
+const NANOSECONDS_PER_MINUTE: u64 = 60000000000
+const WRITER_WAIT_MILLISECONDS: i64 = 3000
+const CONFIG_MAX_BYTES: u64 = 4096
+
+@derive(Copy, Show)
+enum AppError {
+    Usage,
+    InvalidUtf8,
+    TooLong,
+    Empty,
+    Metadata,
+    Config,
+    Full,
+    Storage,
+    StdinRead,
+}
+
+struct QueueReceipt {
+    receipt_id: i64,
+    received_ns: i64,
+    body: str,
+    source: Option<str>,
+    key: Option<str>,
+}
+
+struct QueueSnapshot {
+    count: i64,
+    total_bytes: i64,
+    head_id: Option<i64>,
+    head_received_ns: Option<i64>,
+    cutoff_id: Option<i64>,
+    receipts: Vec<QueueReceipt>,
+}
+
+@derive(Copy)
+pub struct HeadDeadline {
+    pub receipt_id: i64,
+    pub monotonic_due_ns: u64,
+}
+
+service ClockSource {
+    fn wall_ns() -> i64
+    fn monotonic_ns() -> u64
+}
+
+layer SystemClock: ClockSource needs { std.sys.Clock } {
+    fn wall_ns() -> i64 { std.time.wall_ns() }
+    fn monotonic_ns() -> u64 { std.sys.Clock.now() }
+}
+
+layer TestClock: ClockSource {
+    fn wall_ns() -> i64 { 100000000000 }
+    fn monotonic_ns() -> u64 { 900u64 }
+}
+
+service DeadlinePolicy {
+    fn observe_head(prior: Option<HeadDeadline>, receipt_id: i64, received_ns: i64, window_ns: u64) -> HeadDeadline
+    fn is_due(deadline: HeadDeadline) -> bool
+}
+
+layer MonotonicDeadlinePolicy: DeadlinePolicy needs { ClockSource } {
+    fn observe_head(prior: Option<HeadDeadline>, receipt_id: i64, received_ns: i64, window_ns: u64) -> HeadDeadline {
+        observe_head_deadline(
+            prior,
+            receipt_id,
+            received_ns,
+            ClockSource.wall_ns(),
+            ClockSource.monotonic_ns(),
+            window_ns,
+        )
+    }
+
+    fn is_due(deadline: HeadDeadline) -> bool {
+        deadline_is_due(deadline, ClockSource.monotonic_ns())
+    }
+}
+
+service QueueStore {
+    fn enqueue(state_dir: str, body: str, source: Option<str>, key: Option<str>) -> i64 fails { AppError }
+    fn snapshot(state_dir: str, cutoff_id: Option<i64>) -> QueueSnapshot fails { AppError }
+}
+
+layer SqliteQueue: QueueStore needs { std.sys.Fs, std.sys.Clock, ClockSource } {
+    fn enqueue(state_dir: str, body: str, source: Option<str>, key: Option<str>) -> i64 fails { AppError } {
+        enqueue_sqlite(state_dir, body, source, key, .None)?
+    }
+
+    fn snapshot(state_dir: str, cutoff_id: Option<i64>) -> QueueSnapshot fails { AppError } {
+        snapshot_sqlite(state_dir, cutoff_id)?
+    }
+}
+
+fn validate_request(body: str, source: Option<str>, key: Option<str>) fails { AppError } {
+    if body.len() > MAX_TEXT_BYTES { fail .TooLong }
+    if body.trim().is_empty() { fail .Empty }
+    if source.is_some() != key.is_some() { fail .Metadata }
+    if source is .Some(value) {
+        if value.len() == 0 || value.len() > MAX_META_BYTES || value.trim().is_empty() || value.contains("\0") {
+            fail .Metadata
+        }
+    }
+    if key is .Some(value) {
+        if value.len() == 0 || value.len() > MAX_META_BYTES || value.trim().is_empty() || value.contains("\0") {
+            fail .Metadata
+        }
+    }
+    let entry_bytes = body.len() + (if source is .Some(value) { value.len() } else { 0 }) +
+        (if key is .Some(value) { value.len() } else { 0 })
+    if entry_bytes > MAX_ENTRY_BYTES { fail .TooLong }
+}
+
+fn parse_batch_window(text: str) -> i64 fails { AppError } {
+    let root = try { toml.parse(text)? } catch { _ => fail .Config }
+    let value = match root.get("batch_window_minutes") {
+        .Some(toml.Value.Int { v }) => v,
+        .Some(_) => fail .Config,
+        .None => DEFAULT_WINDOW_MINUTES,
+    }
+    if value < MIN_WINDOW_MINUTES || value > MAX_WINDOW_MINUTES { fail .Config }
+    value
+}
+
+fn remaining_window_ns(received_ns: i64, wall_now_ns: i64, window_ns: u64) -> u64 {
+    if wall_now_ns <= received_ns { return window_ns }
+    let age = (wall_now_ns - received_ns).to_u64()
+    if age >= window_ns { return 0 }
+    window_ns - age
+}
+
+priv fn observe_head_deadline(
+    prior: Option<HeadDeadline>,
+    receipt_id: i64,
+    received_ns: i64,
+    wall_now_ns: i64,
+    monotonic_now_ns: u64,
+    window_ns: u64,
+) -> HeadDeadline {
+    if prior is .Some(existing) {
+        if existing.receipt_id == receipt_id { return existing }
+    }
+    let remaining = remaining_window_ns(received_ns, wall_now_ns, window_ns)
+    HeadDeadline { receipt_id, monotonic_due_ns: monotonic_now_ns + remaining }
+}
+
+priv fn deadline_is_due(deadline: HeadDeadline, monotonic_now_ns: u64) -> bool {
+    monotonic_now_ns >= deadline.monotonic_due_ns
+}
+
+fn estimated_remaining_seconds(received_ns: i64, wall_now_ns: i64, window_minutes: i64) -> u64 {
+    let remaining = remaining_window_ns(
+        received_ns,
+        wall_now_ns,
+        window_minutes.to_u64() * NANOSECONDS_PER_MINUTE,
+    )
+    if remaining == 0 { return 0 }
+    (remaining + NANOSECONDS_PER_SECOND - 1) / NANOSECONDS_PER_SECOND
+}
+
+priv fn queue_full(count: i64, bytes: i64, added_bytes: i64) -> bool {
+    count >= MAX_QUEUE_ITEMS || bytes + added_bytes > MAX_QUEUE_BYTES
+}
+
+fn ensure_private_dir(path: str) needs { std.sys.Fs } fails { AppError } {
+    let parent = try { std.path.parent(path)? } catch { _ => fail .Storage }
+    try { std.sys.Fs.make_dir_all(parent)? } catch { _ => fail .Storage }
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => fail .Storage }
+    if !exists {
+        try { std.sys.Fs.create_dir_mode(path, 448)? } catch { _ => fail .Storage }
+    }
+    let stat = try { std.sys.Fs.lstat(path)? } catch { _ => fail .Storage }
+    // MemFs does not model POSIX modes; real state directories must be owner-only and usable.
+    if stat.kind != .Dir || (stat.mode != 0u16 &&
+        ((stat.mode & 63u16) != 0u16 || (stat.mode & 448u16) != 448u16)) { fail .Storage }
+}
+
+fn state_directory() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let base = match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(value) if !value.is_empty() => {
+            if !value.starts_with("/") { fail .Storage }
+            value
+        }
+        _ => {
+            let home = match std.sys.Env.var("HOME") {
+                .Some(value) if !value.is_empty() => value,
+                _ => fail .Storage,
+            }
+            std.path.join(home, ".local/state")
+        }
+    }
+    let path = std.path.join(base, "say_something")
+    ensure_private_dir(path)?
+    path
+}
+
+fn config_directory() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let base = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(value) if !value.is_empty() => {
+            if !value.starts_with("/") { fail .Storage }
+            value
+        }
+        _ => {
+            let home = match std.sys.Env.var("HOME") {
+                .Some(value) if !value.is_empty() => value,
+                _ => fail .Storage,
+            }
+            std.path.join(home, ".config")
+        }
+    }
+    let path = std.path.join(base, "say_something")
+    ensure_private_dir(path)?
+    path
+}
+
+fn load_batch_window(config_dir: str) -> i64 needs { std.sys.Fs } fails { AppError } {
+    let path = std.path.join(config_dir, "config.toml")
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => fail .Config }
+    if !exists { return DEFAULT_WINDOW_MINUTES }
+    let stat = try { std.sys.Fs.lstat(path)? } catch { _ => fail .Config }
+    if stat.kind != .File { fail .Config }
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, CONFIG_MAX_BYTES)? } catch { _ => fail .Config }
+    let text = try { bytes.to_str()? } catch { _ => fail .Config }
+    parse_batch_window(text)?
+}
+
+fn row_integer(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 fails { AppError } {
+    let .Some(value) = rows.cell(row, column) else { fail .Storage }
+    match value.as_i64() {
+        .Some(number) => number,
+        .None => fail .Storage,
+    }
+}
+
+fn row_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { AppError } {
+    let .Some(value) = rows.cell(row, column) else { fail .Storage }
+    match value.as_str() {
+        .Some(text) => text,
+        .None => fail .Storage,
+    }
+}
+
+fn row_optional_text(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> fails { AppError } {
+    let .Some(value) = rows.cell(row, column) else { fail .Storage }
+    value.as_str()
+}
+
+fn make_database(state_dir: str) -> bsqlite.Database needs { std.sys.Fs } fails { AppError } {
+    let path = std.path.join(state_dir, "queue.sqlite")
+    let db = try { bsqlite.Database.open_writer(path, "")? } catch { _ => fail .Storage }
+    db.set_busy_timeout(std.time.millis(WRITER_WAIT_MILLISECONDS))
+    let _ = try { db.exec("PRAGMA journal_mode=DELETE")? } catch { _ => { bsqlite.Database.close(move db); fail .Storage } }
+    let _ = try { db.exec("PRAGMA synchronous=FULL")? } catch { _ => { bsqlite.Database.close(move db); fail .Storage } }
+    let _ = try { db.exec("PRAGMA fullfsync=ON")? } catch { _ => { bsqlite.Database.close(move db); fail .Storage } }
+    db
+}
+
+fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { AppError } {
+    let _ = try {
+        db.exec("CREATE TABLE IF NOT EXISTS pending (receipt_id INTEGER PRIMARY KEY AUTOINCREMENT, received_ns INTEGER NOT NULL, body TEXT NOT NULL, source TEXT, item_key TEXT)")?
+    } catch { _ => fail .Storage }
+}
+
+fn queue_usage(mut db: bsqlite.Database) -> (i64, i64) needs { std.sys.Fs } fails { AppError } {
+    let rows = try {
+        db.query_params("SELECT count(*), COALESCE(sum(length(CAST(body AS BLOB)) + COALESCE(length(CAST(source AS BLOB)), 0) + COALESCE(length(CAST(item_key AS BLOB)), 0)), 0) FROM pending", [])?
+    } catch { _ => fail .Storage }
+    (row_integer(rows, 0, 0)?, row_integer(rows, 0, 1)?)
+}
+
+fn enqueue_sqlite(state_dir: str, body: str, source: Option<str>, key: Option<str>, received_ns: Option<i64>) -> i64
+    needs { std.sys.Fs, std.sys.Clock, ClockSource } fails { AppError } {
+    validate_request(body, source, key)?
+    let lock_path = std.path.join(state_dir, "queue.writer.lock")
+    let writer_lock = try { std.sys.Fs.lock_path_within(lock_path, std.time.millis(WRITER_WAIT_MILLISECONDS))? } catch { _ => fail .Storage }
+    defer std.sys.Fs.Lock.release(move writer_lock)
+    let db = make_database(state_dir)?
+    defer bsqlite.Database.close(move db)
+    ensure_schema(mut db)?
+    try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> i64 {
+            let (count, bytes) = queue_usage(mut tx)?
+            let added = body.len() + (if source is .Some(v) { v.len() } else { 0 }) +
+                (if key is .Some(v) { v.len() } else { 0 })
+            if queue_full(count, bytes, added.to_i64()) { fail AppError.Full }
+            let source_value = match source {
+                .Some(value) => bsqlite.OwnedVal.text(value),
+                .None => bsqlite.OwnedVal.Null,
+            }
+            let key_value = match key {
+                .Some(value) => bsqlite.OwnedVal.text(value),
+                .None => bsqlite.OwnedVal.Null,
+            }
+            let receipt_time = match received_ns {
+                .Some(value) => value,
+                .None => ClockSource.wall_ns(),
+            }
+            let rows = tx.returning_params(
+                "INSERT INTO pending(received_ns, body, source, item_key) VALUES(?, ?, ?, ?) RETURNING receipt_id",
+                [bsqlite.OwnedVal.Int(receipt_time), bsqlite.OwnedVal.text(body), source_value, key_value],
+            )?
+            row_integer(rows, 0, 0)?
+        })?
+    } catch {
+        AppError.Full => fail .Full,
+        _ => fail .Storage,
+    }
+}
+
+fn snapshot_sqlite(state_dir: str, cutoff_id: Option<i64>) -> QueueSnapshot needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let path = std.path.join(state_dir, "queue.sqlite")
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => fail .Storage }
+    if !exists {
+        return QueueSnapshot { count: 0, total_bytes: 0, head_id: .None, head_received_ns: .None, cutoff_id: .None, receipts: [] }
+    }
+    let lock_path = std.path.join(state_dir, "queue.writer.lock")
+    let reader_lock = try {
+        std.sys.Fs.lock_path_within(lock_path, std.time.millis(WRITER_WAIT_MILLISECONDS), .Shared)?
+    } catch { _ => fail .Storage }
+    defer std.sys.Fs.Lock.release(move reader_lock)
+    let db = try { bsqlite.Database.open(path)? } catch { _ => fail .Storage }
+    defer bsqlite.Database.close(move db)
+    let rows = match cutoff_id {
+        .Some(cutoff) => try {
+            db.query_params(
+                "SELECT receipt_id, received_ns, body, source, item_key FROM pending WHERE receipt_id <= ? ORDER BY receipt_id ASC",
+                [bsqlite.OwnedVal.Int(cutoff)],
+            )?
+        } catch { _ => fail .Storage },
+        .None => try {
+            db.query_params("SELECT receipt_id, received_ns, body, source, item_key FROM pending ORDER BY receipt_id ASC", [])?
+        } catch { _ => fail .Storage },
+    }
+    let receipts: Vec<QueueReceipt> = []
+    for row in 0..rows.len() {
+        receipts.push(QueueReceipt {
+            receipt_id: row_integer(rows, row, 0)?,
+            received_ns: row_integer(rows, row, 1)?,
+            body: row_text(rows, row, 2)?,
+            source: row_optional_text(rows, row, 3)?,
+            key: row_optional_text(rows, row, 4)?,
+        })
+    }
+    let head_id: Option<i64> = if receipts.is_empty() { .None } else { .Some(receipts[0].receipt_id) }
+    let head_received_ns: Option<i64> = if receipts.is_empty() { .None } else { .Some(receipts[0].received_ns) }
+    let effective_cutoff: Option<i64> = if receipts.is_empty() { cutoff_id } else { .Some(receipts[receipts.len() - 1].receipt_id) }
+    let total_bytes: i64 = 0
+    for receipt in receipts.view_of() {
+        total_bytes += (receipt.body.len() +
+            (if receipt.source is .Some(value) { value.len() } else { 0 }) +
+            (if receipt.key is .Some(value) { value.len() } else { 0 })).to_i64()
+    }
+    QueueSnapshot {
+        count: receipts.len().to_i64(),
+        total_bytes,
+        head_id,
+        head_received_ns,
+        cutoff_id: effective_cutoff,
+        receipts,
+    }
+}
+
+test "batch config defaults and validates 1 through 15 minutes" {
+    assert parse_batch_window("")? == 5
+    assert parse_batch_window("batch_window_minutes = 1")? == 1
+    assert parse_batch_window("batch_window_minutes = 15")? == 15
+    for text in ["batch_window_minutes = 0", "batch_window_minutes = 16", "batch_window_minutes = \"5\"", "not = ["] {
+        assert (try { parse_batch_window(text)? }) is .Err(AppError.Config)
+    }
+}
+
+test "push caps body and requires bounded complete metadata pair" {
+    let exact = ""
+    for _ in 0..MAX_TEXT_BYTES { exact.push("x") }
+    validate_request(exact, .None, .None)?
+    let metadata = ""
+    for _ in 0..MAX_META_BYTES { metadata.push("m") }
+    validate_request(exact, .Some(metadata.clone()), .Some(metadata))?
+    exact.push("x")
+    assert (try { validate_request(exact, .None, .None)? }) is .Err(AppError.TooLong)
+    assert (try { validate_request("body", .Some("ci"), .None)? }) is .Err(AppError.Metadata)
+    let meta = ""
+    for _ in 0..(MAX_META_BYTES + 1) { meta.push("x") }
+    assert (try { validate_request("body", .Some(meta), .Some("key"))? }) is .Err(AppError.Metadata)
+    assert (try { validate_request("  \n", .None, .None)? }) is .Err(AppError.Empty)
+}
+
+test "wall-age is clamped and an observed head keeps its monotonic deadline" {
+    let window = 300u64 * NANOSECONDS_PER_SECOND
+    let first = provide { TestClock, MonotonicDeadlinePolicy } {
+        DeadlinePolicy.observe_head(.None, 41, 100000000000, window)
+    }
+    assert first.monotonic_due_ns == 300000000900u64
+    assert !deadline_is_due(first, first.monotonic_due_ns - 1)
+    assert deadline_is_due(first, first.monotonic_due_ns)
+
+    let late = observe_head_deadline(.Some(first), 41, 100000000000, 900000000000, 1000u64, window)
+    assert late.monotonic_due_ns == first.monotonic_due_ns
+    let rollback = observe_head_deadline(.Some(first), 41, 100000000000, 50000000000, 2000u64, window)
+    assert rollback.monotonic_due_ns == first.monotonic_due_ns
+    let future = observe_head_deadline(.None, 42, 900000000000, 100000000000, 10u64, window)
+    assert future.monotonic_due_ns == 300000000010u64
+    assert remaining_window_ns(100000000000, 500000000000, window) == 0
+    assert remaining_window_ns(100000000000, 100000000000, window) == window
+}
+
+test "clock provider can be replaced for deterministic wall and monotonic readings" {
+    provide { TestClock, MonotonicDeadlinePolicy } {
+        assert ClockSource.wall_ns() == 100000000000
+        assert ClockSource.monotonic_ns() == 900u64
+        let deadline = DeadlinePolicy.observe_head(.None, 7, 100000000000, 300u64)
+        assert !DeadlinePolicy.is_due(deadline)
+    }
+}
+
+test "status estimate is bounded and never needs message text" {
+    assert estimated_remaining_seconds(100000000000, 100000000000, 1) == 60
+    assert estimated_remaining_seconds(100000000000, 130000000000, 1) == 30
+    assert estimated_remaining_seconds(100000000000, 160000000000, 1) == 0
+    assert estimated_remaining_seconds(900000000000, 100000000000, 1) == 60
+}
+
+test "queue limits reject the next item at exact item and byte bounds" {
+    assert !queue_full(MAX_QUEUE_ITEMS - 1, 0, 1)
+    assert queue_full(MAX_QUEUE_ITEMS, 0, 1)
+    assert !queue_full(0, MAX_QUEUE_BYTES - 1, 1)
+    assert queue_full(0, MAX_QUEUE_BYTES, 1)
+}
+
+test "sqlite queue assigns ordered receipts and persists only pending snapshots" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock } {
+        ensure_private_dir("/state/say_something")?
+        let first = enqueue_sqlite("/state/say_something", "synthetic first", .Some("ci"), .Some("main"), .Some(200000000000))?
+        let second = enqueue_sqlite("/state/say_something", "synthetic second", .Some("ci"), .Some("main"), .Some(100000000000))?
+        assert second > first
+        let snapshot = snapshot_sqlite("/state/say_something", .None)?
+        assert snapshot.count == 2
+        assert snapshot.head_id == .Some(first)
+        assert snapshot.head_received_ns == .Some(200000000000)
+        assert snapshot.cutoff_id == .Some(second)
+        assert snapshot.receipts[0].body == "synthetic first"
+        let _ = enqueue_sqlite("/state/say_something", "late arrival", .None, .None, .Some(300000000000))?
+        let bounded = snapshot_sqlite("/state/say_something", snapshot.cutoff_id)?
+        assert bounded.count == 2
+        assert bounded.receipts.len() == 2
+    }
+}
+
+test "reopened future-dated receipt is clamped to one full window" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock } {
+        ensure_private_dir("/state/say_something")?
+        let receipt = enqueue_sqlite("/state/say_something", "future synthetic receipt", .None, .None, .Some(900000000000))?
+        let reopened = snapshot_sqlite("/state/say_something", .None)?
+        assert reopened.head_id == .Some(receipt)
+        assert reopened.head_received_ns == .Some(900000000000)
+        assert estimated_remaining_seconds(reopened.receipts[0].received_ns, 100000000000, 1) == 60
+    }
+}
+
+test "queue size accounting uses UTF-8 bytes for body and metadata" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock } {
+        ensure_private_dir("/state/say_something")?
+        let _ = enqueue_sqlite("/state/say_something", "é", .Some("é"), .Some("é"), .Some(1))?
+        let snapshot = snapshot_sqlite("/state/say_something", .None)?
+        assert snapshot.total_bytes == 6
+        let db = bsqlite.Database.open("/state/say_something/queue.sqlite")?
+        defer bsqlite.Database.close(move db)
+        let usage = queue_usage(mut db)?
+        assert usage.1 == 6
+    }
+}
+
+test "sqlite queue rejects oversize entries without accepting them" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock } {
+        ensure_private_dir("/state/say_something")?
+        let body = ""
+        for _ in 0..(MAX_TEXT_BYTES + 1) { body.push("x") }
+        assert (try { enqueue_sqlite("/state/say_something", body, .None, .None, .Some(1))? }) is .Err(AppError.TooLong)
+        let snapshot = snapshot_sqlite("/state/say_something", .None)?
+        assert snapshot.count == 0
+    }
+}
+
+test "sqlite queue refuses a full byte budget without dropping accepted records" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock } {
+        ensure_private_dir("/state/say_something")?
+        let path = "/state/say_something/queue.sqlite"
+        let db = bsqlite.Database.open_writer(path, "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE pending (receipt_id INTEGER PRIMARY KEY AUTOINCREMENT, received_ns INTEGER NOT NULL, body TEXT NOT NULL, source TEXT, item_key TEXT)")?
+        let body = ""
+        for _ in 0..MAX_QUEUE_BYTES.to_u64() { body.push("x") }
+        let inserted = db.exec_params(
+            "INSERT INTO pending(received_ns, body, source, item_key) VALUES(1, ?, NULL, NULL)",
+            [bsqlite.OwnedVal.text(body)],
+        )?
+        assert inserted == 1
+        let current = snapshot_sqlite("/state/say_something", .None)?
+        assert current.receipts[0].body.len() == MAX_QUEUE_BYTES.to_u64()
+        assert current.total_bytes == MAX_QUEUE_BYTES
+        assert (try { enqueue_sqlite("/state/say_something", "small new item", .None, .None, .Some(2))? }) is .Err(AppError.Full)
+        let snapshot = snapshot_sqlite("/state/say_something", .None)?
+        assert snapshot.count == 1
+        assert snapshot.receipts[0].body.len() == MAX_QUEUE_BYTES.to_u64()
+    }
+}
