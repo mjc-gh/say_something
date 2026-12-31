@@ -526,6 +526,38 @@ test "queue size accounting uses UTF-8 bytes for body and metadata" {
     }
 }
 
+test "POSIX database, lock, and WAL sidecars are owner-only" {
+    if !(std.os.target() is .MacOs | .Linux) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("say-something-private-db")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state_dir = std.path.join(std.r#test.TempDir.path(temp), "state")
+        ensure_private_dir(state_dir)?
+        secure_writer_sentinel(state_dir)?
+        secure_database_files(state_dir, true)?
+        let path = std.path.join(state_dir, "queue.sqlite")
+        let db = bsqlite.Database.open_writer(path, "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE pending (receipt_id INTEGER PRIMARY KEY AUTOINCREMENT, received_ns INTEGER NOT NULL, body TEXT NOT NULL, source TEXT, item_key TEXT)")?
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        let _ = db.transaction_immediate(|mut tx: bsqlite.Database| {
+            let _ = tx.exec_params(
+                "INSERT INTO pending(received_ns, body, source, item_key) VALUES(1, ?, NULL, NULL)",
+                [bsqlite.OwnedVal.text("private fixture")],
+            )?
+        })?
+        let wal = std.sys.Fs.stat("$path-wal")?
+        let shm = std.sys.Fs.stat("$path-shm")?
+        assert wal.kind == .File && shm.kind == .File
+        assert (wal.mode.to_u32() & FILE_MODE_MASK) == PRIVATE_FILE_MODE
+        assert (shm.mode.to_u32() & FILE_MODE_MASK) == PRIVATE_FILE_MODE
+        let database_stat = std.sys.Fs.stat(path)?
+        let lock_stat = std.sys.Fs.stat(std.path.join(state_dir, ".queue.writer.lock.lock"))?
+        assert (database_stat.mode.to_u32() & FILE_MODE_MASK) == PRIVATE_FILE_MODE
+        assert (lock_stat.mode.to_u32() & FILE_MODE_MASK) == PRIVATE_FILE_MODE
+    }
+}
+
 test "sqlite queue rejects oversize entries without accepting them" {
     provide { std.sys.MemFs, std.sys.Clock.Live, TestClock } {
         ensure_private_dir("/state/say_something")?
