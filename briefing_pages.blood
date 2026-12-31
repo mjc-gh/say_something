@@ -1,0 +1,434 @@
+namespace say_something
+
+const BRIEFING_CHUNK_MAX_INPUTS: u64 = 8
+const BRIEFING_CHUNK_MAX_REQUEST_BYTES: u64 = 65536
+const BRIEFING_MAX_CUTOFF_INPUTS: u64 = 1000
+const BRIEFING_MAX_CHUNKS: u64 = 128
+const BRIEFING_PAGE_MAX_SPEECH_BYTES: u64 = 1200
+const BRIEFING_PAGE_MAX_GROUPS: u64 = 6
+const BRIEFING_PAGE_PAUSE_MILLISECONDS: u64 = 1500
+
+@derive(Copy, Show)
+priv enum ReconciliationFailure {
+    EmptyInput,
+    InvalidCutoff,
+    TooManyInputs,
+    TooManyChunks,
+    UnhandleableInput,
+}
+
+priv struct ReconciliationChunk {
+    pub ordinal: u64,
+    // Keep full inputs, not just bodies: IDs and complete source/key pairs are
+    // required to reconcile evidence after every chunk has finished.
+    pub inputs: Vec<BriefingInput>,
+}
+
+priv struct ReconciliationPlan {
+    pub cutoff_id: i64,
+    pub input_count: u64,
+    pub chunks: Vec<ReconciliationChunk>,
+}
+
+priv struct BriefingPage {
+    pub ordinal: u64,
+    pub group_ids: Vec<str>,
+    // Exact IDs assigned to groups on this page, including explicit
+    // Superseded/Redundant links. These are proposals, never acknowledgements.
+    pub receipt_ids: Vec<i64>,
+    pub speech: str,
+}
+
+priv struct PagePlan {
+    pub pages: Vec<BriefingPage>,
+    pub blocked_groups: Vec<BlockedGroup>,
+}
+
+@derive(Copy, Show)
+priv enum PageBlockReason { SpeechBudget }
+
+priv struct BlockedGroup {
+    pub group_id: str,
+    pub receipt_ids: Vec<i64>,
+    pub reason: PageBlockReason,
+}
+
+@derive(Copy, Show)
+priv enum PageGateStatus { Ready, PausedAbsent, StaleOnly }
+
+priv struct PageGateResult {
+    pub status: PageGateStatus,
+    pub page: Option<BriefingPage>,
+    pub stale_group_ids: Vec<str>,
+    pub progress: Vec<FreshnessProgress>,
+}
+
+priv fn push_input(mut inputs: Vec<BriefingInput>, item: BriefingInput) {
+    inputs.push(item.clone())
+}
+
+priv fn chunk_request_fits(cutoff_id: i64, move inputs: Vec<BriefingInput>) -> bool {
+    let request = try { prepare_briefing_request(cutoff_id, move inputs)? } catch {
+        BriefingFailure.EmptyInput | BriefingFailure.InvalidInput | BriefingFailure.RequestTooLarge |
+            BriefingFailure.ResponseTooLarge | BriefingFailure.InvalidOutput | BriefingFailure.Coverage |
+            BriefingFailure.SpeechTooLong => return false,
+    }
+    request.len() <= BRIEFING_CHUNK_MAX_REQUEST_BYTES
+}
+
+priv fn inputs_within_cutoff(cutoff_id: i64, inputs: Vec<BriefingInput>) -> bool {
+    if cutoff_id <= 0 { return false }
+    for item in inputs.view_of() {
+        if item.receipt_id > cutoff_id { return false }
+    }
+    true
+}
+
+// This only establishes bounded transport work. No chunk is a deliverable
+// decision: speech planning requires one globally validated result covering
+// every receipt at the finite cutoff.
+priv fn plan_reconciliation(cutoff_id: i64, inputs: Vec<BriefingInput>) -> ReconciliationPlan fails { ReconciliationFailure } {
+    if inputs.is_empty() { fail .EmptyInput }
+    if !inputs_within_cutoff(cutoff_id, inputs) { fail .InvalidCutoff }
+    if inputs.len() > BRIEFING_MAX_CUTOFF_INPUTS { fail .TooManyInputs }
+    for i in 0..inputs.len() {
+        let item = inputs[i]
+        if !valid_briefing_input(item) ||
+            (i > 0 && inputs[i - 1].receipt_id >= item.receipt_id) {
+            fail .InvalidCutoff
+        }
+    }
+    let chunks: Vec<ReconciliationChunk> = []
+    let current: Vec<BriefingInput> = []
+    for item in inputs.view_of() {
+        let candidate: Vec<BriefingInput> = []
+        for saved in current.view_of() { push_input(mut candidate, saved) }
+        push_input(mut candidate, item)
+        if !current.is_empty() && (candidate.len() > BRIEFING_CHUNK_MAX_INPUTS || !chunk_request_fits(cutoff_id, candidate.clone())) {
+            if chunks.len() >= BRIEFING_MAX_CHUNKS { fail .TooManyChunks }
+            chunks.push(ReconciliationChunk { ordinal: chunks.len(), inputs: current })
+            current = []
+            push_input(mut current, item)
+        } else {
+            current = candidate
+        }
+        if current.len() == 1 && !chunk_request_fits(cutoff_id, current.clone()) { fail .UnhandleableInput }
+    }
+    if !current.is_empty() {
+        if chunks.len() >= BRIEFING_MAX_CHUNKS { fail .TooManyChunks }
+        chunks.push(ReconciliationChunk { ordinal: chunks.len(), inputs: current })
+    }
+    ReconciliationPlan { cutoff_id, input_count: inputs.len(), chunks }
+}
+
+priv fn render_group(group: FactGroup) -> str {
+    let lead = if !(group.timeline is TimelineAssessment.Ordered) {
+        "Unclear: "
+    } else {
+        match group.status {
+            .Resolved => "Resolved: ",
+            .Ongoing => "Ongoing: ",
+            .Uncertain => "Unclear: ",
+        }
+    }
+    let text = "${lead}${group.claim.trim()}"
+    if text.ends_with(".") || text.ends_with("!") || text.ends_with("?") { text } else { "${text}." }
+}
+
+priv fn page_receipts(result: StructuredConsolidation, group_ids: Vec<str>) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    for link in result.links.view_of() {
+        if group_ids.contains(link.group_id) && !ids.contains(link.receipt_id) { ids.push(link.receipt_id) }
+    }
+    ids
+}
+
+priv fn page_speech(result: StructuredConsolidation, group_ids: Vec<str>) -> str {
+    let speech = ""
+    for group in result.groups.view_of() {
+        if !group_ids.contains(group.group_id) { continue }
+        if !speech.is_empty() { speech.push(" ") }
+        speech.push(render_group(group))
+    }
+    speech
+}
+
+// Validate the complete cutoff before assigning even the first page. This is
+// the cross-chunk barrier: local chunk outputs must first be reconciled into
+// one StructuredConsolidation with globally exact links and support IDs.
+priv fn plan_pages(cutoff_id: i64, inputs: Vec<BriefingInput>, result: StructuredConsolidation) -> PagePlan fails { BriefingFailure } {
+    if !inputs_within_cutoff(cutoff_id, inputs) { fail .InvalidInput }
+    validate_consolidation(inputs, result)?
+    let pages: Vec<BriefingPage> = []
+    let blocked: Vec<BlockedGroup> = []
+    let current_ids: Vec<str> = []
+    for group in result.groups.view_of() {
+        let one: Vec<str> = [group.group_id.clone()].to_vec()
+        let one_speech = page_speech(result, one)
+        if one_speech.len() > BRIEFING_PAGE_MAX_SPEECH_BYTES {
+            blocked.push(BlockedGroup {
+                group_id: group.group_id.clone(),
+                receipt_ids: page_receipts(result, one),
+                reason: .SpeechBudget,
+            })
+            continue
+        }
+        let candidate_ids: Vec<str> = []
+        for saved in current_ids.view_of() { candidate_ids.push(saved.clone()) }
+        candidate_ids.push(group.group_id.clone())
+        let candidate_speech = page_speech(result, candidate_ids)
+        if !current_ids.is_empty() && (candidate_ids.len() > BRIEFING_PAGE_MAX_GROUPS || candidate_speech.len() > BRIEFING_PAGE_MAX_SPEECH_BYTES) {
+            pages.push(BriefingPage {
+                ordinal: pages.len(),
+                group_ids: current_ids,
+                receipt_ids: page_receipts(result, current_ids),
+                speech: page_speech(result, current_ids),
+            })
+            current_ids = [group.group_id.clone()].to_vec()
+        } else {
+            current_ids = candidate_ids
+        }
+    }
+    if !current_ids.is_empty() {
+        pages.push(BriefingPage {
+            ordinal: pages.len(),
+            group_ids: current_ids,
+            receipt_ids: page_receipts(result, current_ids),
+            speech: page_speech(result, current_ids),
+        })
+    }
+    PagePlan { pages, blocked_groups: blocked }
+}
+
+priv fn gate_page(
+    page: BriefingPage,
+    result: StructuredConsolidation,
+    all_inputs: Vec<BriefingInput>,
+    pending_after_cutoff: Vec<BriefingInput>,
+    cutoff_id: i64,
+    progress: Vec<FreshnessProgress>,
+    presence: PresenceResult,
+) -> PageGateResult fails { BriefingFailure } {
+    if !inputs_within_cutoff(cutoff_id, all_inputs) { fail .InvalidInput }
+    validate_consolidation(all_inputs, result)?
+    if !presence_permits_delivery(presence) {
+        return PageGateResult { status: .PausedAbsent, page: .None, stale_group_ids: [], progress: progress.clone() }
+    }
+    let groups: Vec<FactGroup> = []
+    for group in result.groups.view_of() {
+        if page.group_ids.contains(group.group_id) { groups.push(group.clone()) }
+    }
+    let checked = check_matching_arrivals(groups, all_inputs, pending_after_cutoff, cutoff_id, progress)
+    let ready_ids: Vec<str> = []
+    for id in page.group_ids.view_of() {
+        if !checked.stale_group_ids.contains(id) { ready_ids.push(id.clone()) }
+    }
+    if ready_ids.is_empty() {
+        return PageGateResult { status: .StaleOnly, page: .None, stale_group_ids: checked.stale_group_ids, progress: checked.progress }
+    }
+    let speech = ""
+    for group in result.groups.view_of() {
+        if !ready_ids.contains(group.group_id) { continue }
+        if !speech.is_empty() { speech.push(" ") }
+        speech.push(render_group(group))
+    }
+    let ready_page = BriefingPage {
+        ordinal: page.ordinal,
+        group_ids: ready_ids.clone(),
+        receipt_ids: page_receipts(result, ready_ids),
+        speech,
+    }
+    PageGateResult { status: .Ready, page: .Some(ready_page), stale_group_ids: checked.stale_group_ids, progress: checked.progress }
+}
+
+priv fn page_transition(next_page_ordinal: u64) -> Option<u64> {
+    if next_page_ordinal == 0 { .None } else { .Some(BRIEFING_PAGE_PAUSE_MILLISECONDS) }
+}
+
+test "finite cutoff is bounded into chunks while IDs and pairs survive cross-chunk recovery" {
+    let inputs: Vec<BriefingInput> = []
+    for id in 1..11 {
+        let body = if id == 1 { "synthetic deploy failed" } else if id == 9 { "synthetic deploy recovered" } else { "synthetic independent event ${id}" }
+        let source: Option<str> = if id == 1 || id == 9 { .Some("ci") } else { .Some("monitor") }
+        let key: Option<str> = if id == 1 || id == 9 { .Some("release") } else { .Some("event-${id}") }
+        inputs.push(BriefingInput { receipt_id: id.to_i64(), received_ns_utc: id.to_i64() * 100, body, source, key })
+    }
+    let plan = plan_reconciliation(10, inputs)?
+    assert plan.cutoff_id == 10
+    assert plan.input_count == 10
+    assert plan.chunks.len() == 2
+    assert plan.chunks[0].inputs.len() == BRIEFING_CHUNK_MAX_INPUTS
+    assert plan.chunks[0].inputs[0].receipt_id == 1
+    assert plan.chunks[1].inputs[0].receipt_id == 9
+    assert plan.chunks[1].inputs[0].source == .Some("ci")
+    assert plan.chunks[1].inputs[0].key == .Some("release")
+    // The only publishable reconciliation covers both chunk boundaries; a
+    // per-chunk result is intentionally not accepted by plan_pages.
+    let groups: Vec<FactGroup> = [
+        FactGroup { group_id: "release", status: .Resolved, timeline: .Ordered, claim: "the synthetic release recovered after failure", supporting_ids: [1i64, 9i64].to_vec() },
+    ].to_vec()
+    for id in 2..9 {
+        groups.push(FactGroup { group_id: "event-${id}", status: .Ongoing, timeline: .Ordered, claim: "synthetic event ${id} remains open", supporting_ids: [id.to_i64()].to_vec() })
+    }
+    groups.push(FactGroup { group_id: "event-10", status: .Ongoing, timeline: .Ordered, claim: "synthetic event 10 remains open", supporting_ids: [10i64].to_vec() })
+    let links: Vec<ReceiptLink> = []
+    for id in 1..11 {
+        links.push(ReceiptLink { receipt_id: id.to_i64(), relation: .Represented, group_id: if id == 1 || id == 9 { "release" } else { "event-${id}" } })
+    }
+    let global = StructuredConsolidation { groups, links }
+    validate_consolidation(inputs, global)?
+    let page_plan = plan_pages(10, inputs, global)?
+    assert page_plan.pages.len() >= 1
+    assert !page_plan.pages[0].speech.contains("synthetic deploy failed")
+    assert page_plan.pages[0].speech.contains("the synthetic release recovered after failure")
+}
+
+test "pages keep fact groups intact and propose only exactly linked IDs" {
+    let inputs: Vec<BriefingInput> = []
+    for id in 1..9 {
+        let body = if id == 1 { "synthetic first report" } else { "synthetic report ${id}" }
+        let source: Option<str> = if id == 1 || id == 2 { .Some("ci") } else { .None }
+        let key: Option<str> = if id == 1 || id == 2 { .Some("first") } else { .None }
+        inputs.push(BriefingInput { receipt_id: id.to_i64(), received_ns_utc: id.to_i64(), body, source, key })
+    }
+    let groups: Vec<FactGroup> = [
+        FactGroup { group_id: "g1", status: .Ongoing, timeline: .Ordered, claim: "first synthetic issue remains open", supporting_ids: [1i64].to_vec() },
+    ].to_vec()
+    for id in 3..9 {
+        groups.push(FactGroup { group_id: "g${id - 1}", status: .Ongoing, timeline: .Ordered, claim: "synthetic issue ${id} remains open", supporting_ids: [id.to_i64()].to_vec() })
+    }
+    let links: Vec<ReceiptLink> = [
+        ReceiptLink { receipt_id: 1, relation: .Represented, group_id: "g1" },
+        ReceiptLink { receipt_id: 2, relation: .Redundant, group_id: "g1" },
+    ].to_vec()
+    for id in 3..9 { links.push(ReceiptLink { receipt_id: id.to_i64(), relation: .Represented, group_id: "g${id - 1}" }) }
+    let result = StructuredConsolidation { groups, links }
+    let planned = plan_pages(8, inputs, result)?
+    assert planned.blocked_groups.is_empty()
+    assert planned.pages.len() == 2
+    assert planned.pages[0].group_ids.len() == BRIEFING_PAGE_MAX_GROUPS
+    assert planned.pages[0].receipt_ids.len() == 7
+    assert planned.pages[0].receipt_ids.contains(1)
+    assert planned.pages[0].receipt_ids.contains(2)
+    assert planned.pages[1].group_ids == ["g7"].to_vec()
+    assert planned.pages[1].receipt_ids == [8i64].to_vec()
+    assert page_transition(0) is .None
+    assert page_transition(1) == .Some(BRIEFING_PAGE_PAUSE_MILLISECONDS)
+}
+
+test "absence pauses a page and freshness blocks matching group but not independent group" {
+    let inputs: Vec<BriefingInput> = [
+        BriefingInput { receipt_id: 1, received_ns_utc: 1, body: "synthetic API failure", source: .Some("ci"), key: .Some("api") },
+        BriefingInput { receipt_id: 2, received_ns_utc: 2, body: "synthetic disk alarm", source: .Some("monitor"), key: .Some("disk") },
+    ].to_vec()
+    let groups: Vec<FactGroup> = [
+        FactGroup { group_id: "api", status: .Ongoing, timeline: .Ordered, claim: "synthetic API remains down", supporting_ids: [1i64].to_vec() },
+        FactGroup { group_id: "disk", status: .Ongoing, timeline: .Ordered, claim: "synthetic disk alarm remains active", supporting_ids: [2i64].to_vec() },
+    ].to_vec()
+    let result = StructuredConsolidation { groups, links: [
+        ReceiptLink { receipt_id: 1, relation: .Represented, group_id: "api" },
+        ReceiptLink { receipt_id: 2, relation: .Represented, group_id: "disk" },
+    ].to_vec() }
+    let planned = plan_pages(10, inputs, result)?
+    let initial = initial_progress(result.groups, 10)
+    let away = gate_page(planned.pages[0], result, inputs, [], 10, initial, .Away)?
+    assert away.status is PageGateStatus.PausedAbsent
+    assert away.page is .None
+    assert away.progress.len() == initial.len()
+    assert away.progress[0].checked_through_id == initial[0].checked_through_id
+    let arrivals: Vec<BriefingInput> = [
+        BriefingInput { receipt_id: 11, received_ns_utc: 11, body: "synthetic newer API recovery", source: .Some("ci"), key: .Some("api") },
+        BriefingInput { receipt_id: 12, received_ns_utc: 12, body: "synthetic API remains unstable", source: .Some("ci"), key: .Some("api") },
+        BriefingInput { receipt_id: 13, received_ns_utc: 13, body: "unrelated synthetic work", source: .None, key: .None },
+    ].to_vec()
+    let ready = gate_page(planned.pages[0], result, inputs, arrivals, 10, initial, .Present)?
+    assert ready.status is PageGateStatus.Ready
+    assert ready.stale_group_ids == ["api"].to_vec()
+    let .Some(independent) = ready.page else { fail BriefingFailure.Coverage }
+    assert independent.group_ids == ["disk"].to_vec()
+    assert independent.receipt_ids == [2i64].to_vec()
+    assert independent.speech.contains("synthetic disk alarm remains active")
+    assert !independent.speech.contains("synthetic API remains down")
+    assert ready.progress[0].checked_through_id == 13
+    assert ready.progress[1].checked_through_id == 13
+}
+
+test "request byte cap splits transport chunks and unhandleable single input fails closed" {
+    let large_body = ""
+    for _ in 0..16000 { large_body.push("x") }
+    let inputs: Vec<BriefingInput> = []
+    for id in 1..7 {
+        inputs.push(BriefingInput { receipt_id: id.to_i64(), received_ns_utc: id.to_i64(), body: large_body.clone(), source: .None, key: .None })
+    }
+    let plan = plan_reconciliation(6, inputs)?
+    assert plan.chunks.len() > 1
+    for chunk in plan.chunks.view_of() {
+        let request = prepare_briefing_request(6, chunk.inputs.clone())?
+        assert request.len() <= BRIEFING_CHUNK_MAX_REQUEST_BYTES
+    }
+    let escaped = ""
+    for _ in 0..16000 { escaped.push("\0") }
+    let impossible: Vec<BriefingInput> = [BriefingInput {
+        receipt_id: 9,
+        received_ns_utc: 9,
+        body: escaped,
+        source: .None,
+        key: .None,
+    }].to_vec()
+    assert (try { plan_reconciliation(9, impossible)? }) is .Err(ReconciliationFailure.UnhandleableInput)
+}
+
+test "a group over page speech bounds is blocked without blocking independent groups" {
+    let huge = ""
+    for _ in 0..(BRIEFING_PAGE_MAX_SPEECH_BYTES + 1) { huge.push("x") }
+    let inputs: Vec<BriefingInput> = [
+        BriefingInput { receipt_id: 1, received_ns_utc: 1, body: "synthetic oversized fact", source: .None, key: .None },
+        BriefingInput { receipt_id: 2, received_ns_utc: 2, body: "synthetic brief fact", source: .None, key: .None },
+    ].to_vec()
+    let result = StructuredConsolidation {
+        groups: [
+            FactGroup { group_id: "large", status: .Ongoing, timeline: .Ordered, claim: huge, supporting_ids: [1i64].to_vec() },
+            FactGroup { group_id: "small", status: .Ongoing, timeline: .Ordered, claim: "independent synthetic fact remains open", supporting_ids: [2i64].to_vec() },
+        ].to_vec(),
+        links: [
+            ReceiptLink { receipt_id: 1, relation: .Represented, group_id: "large" },
+            ReceiptLink { receipt_id: 2, relation: .Represented, group_id: "small" },
+        ].to_vec(),
+    }
+    let planned = plan_pages(2, inputs, result)?
+    assert planned.blocked_groups.len() == 1
+    assert planned.blocked_groups[0].group_id == "large"
+    assert planned.blocked_groups[0].receipt_ids == [1i64].to_vec()
+    assert planned.blocked_groups[0].reason is PageBlockReason.SpeechBudget
+    assert planned.pages.len() == 1
+    assert planned.pages[0].group_ids == ["small"].to_vec()
+    assert planned.pages[0].receipt_ids == [2i64].to_vec()
+}
+
+test "restart planning derives only from entries still pending" {
+    let remaining: Vec<BriefingInput> = [
+        BriefingInput { receipt_id: 22, received_ns_utc: 22, body: "synthetic still pending", source: .Some("monitor"), key: .Some("open") },
+    ].to_vec()
+    let plan = plan_reconciliation(22, remaining)?
+    assert plan.chunks.len() == 1
+    assert plan.chunks[0].inputs[0].receipt_id == 22
+    let result = StructuredConsolidation {
+        groups: [FactGroup { group_id: "open", status: .Ongoing, timeline: .Ordered, claim: "synthetic issue remains pending", supporting_ids: [22i64].to_vec() }].to_vec(),
+        links: [ReceiptLink { receipt_id: 22, relation: .Represented, group_id: "open" }].to_vec(),
+    }
+    let pages = plan_pages(22, remaining, result)?
+    assert pages.pages.len() == 1
+    assert pages.pages[0].receipt_ids == [22i64].to_vec()
+    let outside: Vec<BriefingInput> = [BriefingInput {
+        receipt_id: 22,
+        received_ns_utc: 22,
+        body: "synthetic still pending",
+        source: .Some("monitor"),
+        key: .Some("open"),
+    }].to_vec()
+    let outside_result = StructuredConsolidation {
+        groups: [FactGroup { group_id: "open", status: .Ongoing, timeline: .Ordered, claim: "synthetic issue remains pending", supporting_ids: [22i64].to_vec() }].to_vec(),
+        links: [ReceiptLink { receipt_id: 22, relation: .Represented, group_id: "open" }].to_vec(),
+    }
+    assert (try { plan_pages(21, outside, outside_result)? }) is .Err(BriefingFailure.InvalidInput)
+}
