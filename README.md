@@ -115,6 +115,25 @@ component is not called by `worker`, and the config block does not enable reques
 continues to fail closed with `presence_unsupported,playback_unverified`; it has no real delivery or
 acknowledgement path. `push` and `status` remain network-independent.
 
+## Direct Anthropic component (not connected to delivery)
+
+Tracer bullet 04b adds a separate Messages API DTO and provider adapter; it does not reuse the
+OpenRouter wire schema. Its explicit config is `[model]` with `provider = "anthropic"` and a
+nonempty Claude model `id`. The adapter uses the fixed
+`https://api.anthropic.com/v1/messages` endpoint, `x-api-key`, and the `anthropic-version:
+2023-06-01` header. Its blocking system-libcurl binding verifies TLS peer and host, disables
+redirects and raw traces, uses 10-second connect / 30-second total timeouts, and caps requests at
+256 KiB and responses at 64 KiB. Accepted speech is limited to 4 KiB and requires one text block
+with `stop_reason = "end_turn"`; max-token completion is rejected. The only credential source is
+the worker environment variable `ANTHROPIC_API_KEY`.
+
+The Anthropic provider remains a disabled component: `worker` is intentionally still blocked by
+`presence_unsupported,playback_unverified` and does not call either provider. There is no fallback
+between providers. Provider tests use a fake transport with synthetic fixtures; they open no
+sockets. `push` and `status` do not consult model setup or access the network. Direct Anthropic live
+acceptance, audio delivery, presence-gated worker integration, and credential-backed requests have
+not been performed.
+
 Enabling cloud summarization in a future integrated build opts eligible queued updates into transfer:
 selected update text, source/key metadata when present, and neutral system instructions leave the
 machine. OpenRouter may route requests to upstream providers; this app does not constrain upstream

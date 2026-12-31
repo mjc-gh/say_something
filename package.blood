@@ -6,7 +6,7 @@ Package {
     caps: [.Env, .Stdio, .Clock, .Fs, .Random]
     deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }, Dep { name: "toml", source: .Blood }]
     ffi: Ffi {
-        symbols: ["say_something_openrouter_post"]
-        common: Link { c_sources: ["native/openrouter_curl.c"], libs: ["curl"] }
+        symbols: ["say_something_openrouter_post", "say_something_anthropic_post"]
+        common: Link { c_sources: ["native/openrouter_curl.c", "native/anthropic_curl.c"], libs: ["curl"] }
     }
 }
