@@ -217,24 +217,17 @@ grep -qx 'blocked_reason: presence_unsupported,playback_unverified' "$tmp/stdout
 ! grep -q 'private synthetic\|caller' "$tmp/stdout" "$tmp/stderr"
 [ ! -e "$NEVER_SPEAK" ] || { echo "smoke: inspection launched speech" >&2; exit 1; }
 
-# ID listing has no receipt content; a failed multi-ID discard is atomic, then an exact discard works.
-first_id=$(sqlite3 "$db" 'SELECT min(receipt_id) FROM pending')
-second_id=$(sqlite3 "$db" 'SELECT min(receipt_id) FROM pending WHERE receipt_id > (SELECT min(receipt_id) FROM pending)')
+# ID listing has no receipt content. Do not invoke CLI discard here: native Blood tests exercise
+# the same production discard-under-lock helper with a temporary singleton root and queue.
 ids=$(sqlite3 "$db" 'SELECT group_concat(receipt_id, ",") FROM (SELECT receipt_id FROM pending ORDER BY receipt_id)')
 "$binary" status --ids >"$tmp/stdout" 2>"$tmp/stderr"
 grep -qx "pending_ids: $ids" "$tmp/stdout"
 ! grep -q 'private synthetic\|caller' "$tmp/stdout" "$tmp/stderr"
-expect_failure "$binary" discard "$first_id" 999999
-[ "$(status_count)" -eq 17 ]
-! grep -q 'private synthetic' "$tmp/stderr"
-"$binary" discard "$first_id" >"$tmp/stdout" 2>"$tmp/stderr"
-assert_quiet
-[ "$(status_count)" -eq 16 ]
-[ "$(sqlite3 "$db" "SELECT count(*) FROM pending WHERE receipt_id = $second_id")" -eq 1 ]
+[ "$(sqlite3 "$db" 'SELECT count(*) FROM pending')" -eq 17 ]
 "$binary" status >"$tmp/stdout" 2>"$tmp/stderr"
 grep -qx 'blocked_reason: presence_unsupported,playback_unverified' "$tmp/stdout"
 ! grep -q 'private synthetic\|caller' "$tmp/stdout" "$tmp/stderr"
-[ ! -e "$NEVER_SPEAK" ] || { echo "smoke: status/discard launched speech" >&2; exit 1; }
+[ ! -e "$NEVER_SPEAK" ] || { echo "smoke: status launched speech" >&2; exit 1; }
 
 # Cloud config is not consulted by local producer or inspection paths in this disabled slice.
 mkdir -p "$tmp/invalid-model-config" "$tmp/invalid-model-state"
@@ -252,8 +245,8 @@ XDG_CONFIG_HOME="$tmp/invalid-model-config" XDG_STATE_HOME="$tmp/invalid-model-s
 grep -qx 'pending: 1' "$tmp/stdout"
 ! grep -q 'synthetic local-only update' "$tmp/stdout" "$tmp/stderr"
 
-# The previous-schema fixture upgrades in place. Worker upkeep expires old history even with
-# recording disabled, preserves pending IDs/order, and the history CLI safely escapes controls.
+# The previous-schema fixture upgrades in place. History inspection expires old entries even with
+# recording disabled, preserves pending IDs/order, and safely escapes controls. Do not invoke worker.
 legacy_history_state="$tmp/legacy-history-state"
 mkdir -m 700 -p "$legacy_history_state/say_something"
 sqlite3 "$legacy_history_state/say_something/queue.sqlite" < tests/fixtures/06-pending-only-schema.sql
@@ -271,12 +264,10 @@ grep -qx 'history: empty' "$tmp/stdout"
 [ "$(sqlite3 "$legacy_history_state/say_something/queue.sqlite" 'SELECT count(*) FROM sqlite_master WHERE type = "table" AND name = "spoken_history"')" -eq 1 ]
 sqlite3 "$legacy_history_state/say_something/queue.sqlite" \
     "INSERT INTO spoken_history(completed_ns, final_text) VALUES(1, 'expired synthetic'); INSERT INTO spoken_history(completed_ns, final_text) VALUES(2000000000000000000, 'safe' || char(10) || char(27) || '[31m');"
-XDG_STATE_HOME="$legacy_history_state" "$binary" worker >"$tmp/stdout" 2>"$tmp/stderr"
-grep -qx 'blocked_ids: 41,77' "$tmp/stdout"
-[ "$(sqlite3 "$legacy_history_state/say_something/queue.sqlite" 'SELECT count(*) FROM spoken_history WHERE completed_ns = 1')" -eq 0 ]
-[ "$(sqlite3 "$legacy_history_state/say_something/queue.sqlite" 'SELECT count(*) FROM pending')" -eq 2 ]
 XDG_STATE_HOME="$legacy_history_state" "$binary" history --limit 1 >"$tmp/stdout" 2>"$tmp/stderr"
 grep -Fq 'safe\x0A\x1B[31m' "$tmp/stdout"
+[ "$(sqlite3 "$legacy_history_state/say_something/queue.sqlite" 'SELECT count(*) FROM spoken_history WHERE completed_ns = 1')" -eq 0 ]
+[ "$(sqlite3 "$legacy_history_state/say_something/queue.sqlite" 'SELECT count(*) FROM pending')" -eq 2 ]
 expect_failure "$binary" history --limit 101
 XDG_STATE_HOME="$legacy_history_state" "$binary" history --clear >"$tmp/stdout" 2>"$tmp/stderr"
 grep -qx 'history cleared' "$tmp/stdout"

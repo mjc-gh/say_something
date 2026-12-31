@@ -146,8 +146,9 @@ the pending batch can replay.
 
 Run deterministic native CLI contention/reopen smoke checks with `tests/smoke.sh build/say_something`
 (the smoke script uses the host `sqlite3` CLI for independent file inspection). It deliberately avoids
-invoking `worker`, which would touch the real OS-user singleton path. Isolated native Blood tests use a
-temporary lock root, verify owner/mode checks and lock contention, and remove the entire temp tree.
+invoking `worker` or `discard`, which would touch the real OS-user singleton path. Isolated native
+Blood tests invoke the same production lock/discard helpers under a temporary root, verify owner/mode
+checks and lock contention, and remove the entire temp tree.
 Automated lifecycle tests use synthetic SQLite records, fake clocks, presence probes and an explicit
 speaker start/poll/cancel/reap provider; they do not play audio or access the network. The bounded
 policy driver snapshots the queue, preserves the oldest-head monotonic deadline, renders deterministic

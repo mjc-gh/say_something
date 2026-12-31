@@ -188,6 +188,18 @@ layer NoWorkerQueueHook: WorkerQueueHook {
     }
 }
 
+layer FakeQueueHookFailure: WorkerQueueHook {
+    fn after_outer_poll(state_dir: str, poll_index: u64) fails { AppError } {
+        let _ = state_dir
+        let _ = poll_index
+    }
+    fn after_playback_poll(state_dir: str, poll_index: u64) fails { AppError } {
+        let _ = state_dir
+        let _ = poll_index
+        fail AppError.Storage
+    }
+}
+
 layer FakeLateArrivalHook: WorkerQueueHook needs { std.sys.Fs, std.sys.Clock, ClockSource } {
     fn after_outer_poll(state_dir: str, poll_index: u64) fails { AppError } {
         let _ = state_dir
@@ -484,7 +496,17 @@ priv fn run_delivery_attempt(
         events.push(WorkerEvent.Poll)
         match DeliverySpeaker.poll(handle, poll_index) {
             .Running => {
-                WorkerQueueHook.after_playback_poll(state_dir, poll_index)?
+                let hook_error: Option<AppError> = try {
+                    WorkerQueueHook.after_playback_poll(state_dir, poll_index)?
+                    .None
+                } catch { error => .Some(error) }
+                if hook_error.is_some() {
+                    let (reaped, canceled_events) = cancel_and_reap(handle, move events)
+                    return delivery_report(
+                        if reaped { DeliveryCycleResult.PlaybackFailed } else { DeliveryCycleResult.ReapFailed },
+                        canceled_events, ids, .None, .Some(deadline),
+                    )
+                }
                 WorkerClock.wait_ns(WORKER_POLL_INTERVAL_NS)
             },
             .FailedAndReaped => return delivery_report(DeliveryCycleResult.PlaybackFailed, events, ids, .None, .Some(deadline)),
@@ -833,6 +855,25 @@ test "playback failure, reap failure and unsupported backend never acknowledge" 
         }
         assert unavailable.status is DeliveryCycleResult.PlaybackUnavailable
         assert worker_event_count(unavailable.events, .Ack) == 0u64
+        assert snapshot_sqlite("/state/say_something", .None)?.count == 1
+    }
+}
+
+test "failure after start cancels and reaps before return without acknowledging" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue, FakeWorkerClock, FakeWorkerPresent, FakeDeliveryHangs, FakeQueueHookFailure } {
+        ensure_private_dir("/state/say_something")?
+        let _ = enqueue_sqlite("/state/say_something", "synthetic hook failure", .None, .None, .Some(98000000000))?
+        let report = run_bounded_worker("/state/say_something", 1000000000u64, parse_history_config("")?, 1u64, 4u64)?
+        assert report.status is DeliveryCycleResult.PlaybackFailed
+        assert worker_event_count(report.events, .Start) == 1u64
+        assert worker_event_count(report.events, .Poll) == 1u64
+        assert worker_event_count(report.events, .Cancel) == 1u64
+        assert worker_event_count(report.events, .Reap) == 1u64
+        assert worker_event_count(report.events, .Ack) == 0u64
+        let .Some(poll) = worker_event_position(report.events, .Poll) else { fail AppError.Storage }
+        let .Some(cancel) = worker_event_position(report.events, .Cancel) else { fail AppError.Storage }
+        let .Some(reap) = worker_event_position(report.events, .Reap) else { fail AppError.Storage }
+        assert poll < cancel && cancel < reap
         assert snapshot_sqlite("/state/say_something", .None)?.count == 1
     }
 }
