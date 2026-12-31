@@ -217,4 +217,20 @@ grep -qx 'blocked_reason: presence_unsupported,playback_unverified' "$tmp/stdout
 ! grep -q 'private synthetic\|caller' "$tmp/stdout" "$tmp/stderr"
 [ ! -e "$NEVER_SPEAK" ] || { echo "smoke: status/discard launched speech" >&2; exit 1; }
 
+# Cloud config is not consulted by local producer or inspection paths in this disabled slice.
+mkdir -p "$tmp/invalid-model-config" "$tmp/invalid-model-state"
+chmod 700 "$tmp/invalid-model-config" "$tmp/invalid-model-state"
+cat >"$tmp/invalid-model-config/config.toml" <<'TOML'
+[model]
+provider = "anthropic"
+id = ""
+TOML
+XDG_CONFIG_HOME="$tmp/invalid-model-config" XDG_STATE_HOME="$tmp/invalid-model-state" \
+    "$binary" push 'synthetic local-only update' >"$tmp/stdout" 2>"$tmp/stderr"
+assert_quiet
+XDG_CONFIG_HOME="$tmp/invalid-model-config" XDG_STATE_HOME="$tmp/invalid-model-state" \
+    "$binary" status >"$tmp/stdout" 2>"$tmp/stderr"
+grep -qx 'pending: 1' "$tmp/stdout"
+! grep -q 'synthetic local-only update' "$tmp/stdout" "$tmp/stderr"
+
 echo "presence-gated blocked-mode smoke: passed (no audio or network)"

@@ -1,10 +1,10 @@
 # say_something
 
-A Blood CLI for durable batching of context updates. It accepts updates into a private local queue and provides a manually invoked, fail-closed worker. Automatic delivery remains blocked until exact desktop presence transitions and cancellable local playback are live-verified. No model provider is contacted. Start with the [tracer-bullet roadmap](plans/README.md).
+A Blood CLI for durable batching of context updates. It accepts updates into a private local queue and provides a manually invoked, fail-closed worker. Automatic delivery remains blocked until exact desktop presence transitions and cancellable local playback are live-verified. The OpenRouter provider component is implemented and tested behind replaceable transport, but is not wired to the worker; this build does not contact a model provider. Start with the [tracer-bullet roadmap](plans/README.md).
 
 ## Blood development
 
-The project pins [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) in `package.blood`. Blood is pre-alpha; use the pinned version rather than upgrading it as part of a feature. Upstream's prebuilt tools support Apple Silicon macOS 15+ with Xcode Command Line Tools and supported x86-64/arm64 Linux hosts with glibc 2.27+ and Clang 16+. See the [upstream host requirements](https://github.com/anomalyco/blood/tree/v0.0.28#get-started). These are compiler requirements, not claims that automatic speech works on those desktops.
+The project pins [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) in `package.blood`. Blood is pre-alpha; use the pinned version rather than upgrading it as part of a feature. Upstream's prebuilt tools support Apple Silicon macOS 15+ with Xcode Command Line Tools and supported x86-64/arm64 Linux hosts with glibc 2.27+ and Clang 16+. The native OpenRouter adapter also needs system libcurl headers and library (provided by the macOS SDK or a Linux libcurl development package). See the [upstream host requirements](https://github.com/anomalyco/blood/tree/v0.0.28#get-started). These are compiler requirements, not claims that automatic speech works on those desktops.
 
 If you already have Blood on your `PATH`, run `blood toolchain install 0.0.28`. For a first install, download the versioned upstream installer to a private temporary directory, review it, then run it:
 
@@ -89,3 +89,34 @@ they do not play audio or access the network. Blood 0.0.28 provides child-proces
 operations, but this implementation has no real speech child/backend and therefore does not attempt
 automatic delivery or claim cancellation behavior. Native presence probes, delivery, acknowledgements,
 and model summarization remain unavailable until their platform checks are completed.
+
+## OpenRouter component (not connected to delivery)
+
+Tracer bullet 04a adds OpenRouter request/response DTOs and a blocking system-libcurl adapter. It uses
+the fixed HTTPS chat-completions endpoint, requires TLS peer and host verification, disables redirects,
+sets 10-second connect / 30-second total timeouts, caps encoded request bodies at 256 KiB, provider
+responses at 64 KiB and accepted speech at 4 KiB, and never enables raw curl traces. Request and
+response bytes and the selected credential stay in memory. A maximum accepted item (16,384-byte text
+plus up to 128 bytes each of source and key metadata) fits the request budget by itself; a larger
+complete batch is rejected rather than partly submitted or acknowledged.
+Automated provider tests replace the transport and use synthetic data; they open no sockets.
+
+The intended explicit setting is:
+
+```toml
+[model]
+provider = "openrouter"
+id = "openai/your-chosen-model"
+```
+
+When a future worker integration is enabled, its credential source is only the worker environment
+variable `OPENROUTER_API_KEY`; credentials are not accepted in config or CLI arguments. **Today, this
+component is not called by `worker`, and the config block does not enable requests.** The worker
+continues to fail closed with `presence_unsupported,playback_unverified`; it has no real delivery or
+acknowledgement path. `push` and `status` remain network-independent.
+
+Enabling cloud summarization in a future integrated build opts eligible queued updates into transfer:
+selected update text, source/key metadata when present, and neutral system instructions leave the
+machine. OpenRouter may route requests to upstream providers; this app does not constrain upstream
+routing or guarantee provider-side retention. Use `status --ids` followed by `discard ID...` to remove
+specific updates before any future integrated cloud submission.
