@@ -1,15 +1,16 @@
 namespace say_something
 
-const BRIEFING_CHUNK_MAX_INPUTS: u64 = 8
-const BRIEFING_CHUNK_MAX_REQUEST_BYTES: u64 = 65536
-const BRIEFING_MAX_CUTOFF_INPUTS: u64 = 1000
-const BRIEFING_MAX_CHUNKS: u64 = 128
-const BRIEFING_PAGE_MAX_SPEECH_BYTES: u64 = 1200
-const BRIEFING_PAGE_MAX_GROUPS: u64 = 6
-const BRIEFING_PAGE_PAUSE_MILLISECONDS: u64 = 1500
+pub const BRIEFING_CHUNK_MAX_INPUTS: u64 = 8
+pub const BRIEFING_CHUNK_MAX_REQUEST_BYTES: u64 = 262144
+pub const BRIEFING_MAX_CUTOFF_INPUTS: u64 = 1000
+pub const BRIEFING_MAX_CHUNKS: u64 = 128
+pub const BRIEFING_MAX_PROVIDER_REQUESTS: u64 = 129
+pub const BRIEFING_PAGE_MAX_SPEECH_BYTES: u64 = 1200
+pub const BRIEFING_PAGE_MAX_GROUPS: u64 = 6
+pub const BRIEFING_PAGE_PAUSE_MILLISECONDS: u64 = 1500
 
 @derive(Copy, Show)
-priv enum ReconciliationFailure {
+pub enum ReconciliationFailure {
     EmptyInput,
     InvalidCutoff,
     TooManyInputs,
@@ -17,20 +18,20 @@ priv enum ReconciliationFailure {
     UnhandleableInput,
 }
 
-priv struct ReconciliationChunk {
+pub struct ReconciliationChunk {
     pub ordinal: u64,
     // Keep full inputs, not just bodies: IDs and complete source/key pairs are
     // required to reconcile evidence after every chunk has finished.
     pub inputs: Vec<BriefingInput>,
 }
 
-priv struct ReconciliationPlan {
+pub struct ReconciliationPlan {
     pub cutoff_id: i64,
     pub input_count: u64,
     pub chunks: Vec<ReconciliationChunk>,
 }
 
-priv struct BriefingPage {
+pub struct BriefingPage {
     pub ordinal: u64,
     pub group_ids: Vec<str>,
     pub style: PresentationStyle,
@@ -40,24 +41,24 @@ priv struct BriefingPage {
     pub speech: str,
 }
 
-priv struct PagePlan {
+pub struct PagePlan {
     pub pages: Vec<BriefingPage>,
     pub blocked_groups: Vec<BlockedGroup>,
 }
 
 @derive(Copy, Show)
-priv enum PageBlockReason { SpeechBudget }
+pub enum PageBlockReason { SpeechBudget }
 
-priv struct BlockedGroup {
+pub struct BlockedGroup {
     pub group_id: str,
     pub receipt_ids: Vec<i64>,
     pub reason: PageBlockReason,
 }
 
 @derive(Copy, Show)
-priv enum PageGateStatus { Ready, PausedAbsent, StaleOnly }
+pub enum PageGateStatus { Ready, PausedAbsent, StaleOnly }
 
-priv struct PageGateResult {
+pub struct PageGateResult {
     pub status: PageGateStatus,
     pub page: Option<BriefingPage>,
     pub stale_group_ids: Vec<str>,
@@ -68,15 +69,31 @@ priv fn push_input(mut inputs: Vec<BriefingInput>, item: BriefingInput) {
     inputs.push(item.clone())
 }
 
-priv fn chunk_request_fits(cutoff_id: i64, move inputs: Vec<BriefingInput>) -> bool {
-    let request = try { prepare_briefing_request_for_persona(cutoff_id, move inputs, neutral_persona())? } catch {
+priv fn chunk_request_fits(cutoff_id: i64, move inputs: Vec<BriefingInput>, persona: Persona) -> bool {
+    let data = try { encode_briefing_batch(cutoff_id, inputs)? } catch {
         BriefingFailure.EmptyInput | BriefingFailure.InvalidInput | BriefingFailure.RequestTooLarge |
             BriefingFailure.ResponseTooLarge | BriefingFailure.InvalidOutput | BriefingFailure.Coverage |
             BriefingFailure.SpeechTooLong => return false,
     }
-    // Reserve worst-case JSON escaping (six output bytes per control byte) for
-    // the bounded custom persona prompt.
-    request.len() + (PERSONA_MAX_PROMPT_BYTES * 6) <= BRIEFING_CHUNK_MAX_REQUEST_BYTES
+    // Check both exact provider envelopes at the longest accepted model ID.
+    // These builders account for the second JSON-escaping layer used by each
+    // provider and include its actual system/schema framing.
+    let model_id = "\"".repeat(256u64)
+    let openrouter = try { make_openrouter_structured_request_for_persona(model_id, data.clone(), persona)? } catch {
+        ProviderFailure.InvalidSetup | ProviderFailure.AwayOrUnknown | ProviderFailure.RequestTooLarge |
+            ProviderFailure.Timeout | ProviderFailure.Temporary | ProviderFailure.RateLimited |
+            ProviderFailure.Authentication | ProviderFailure.ModelRejected | ProviderFailure.ResponseTooLarge |
+            ProviderFailure.InvalidResponse | ProviderFailure.Incomplete | ProviderFailure.EmptySummary |
+            ProviderFailure.SpeechTooLong | ProviderFailure.InvalidOutput | ProviderFailure.FreshnessStale => return false,
+    }
+    let anthropic = try { make_anthropic_structured_request_for_persona(model_id, data, persona)? } catch {
+        ProviderFailure.InvalidSetup | ProviderFailure.AwayOrUnknown | ProviderFailure.RequestTooLarge |
+            ProviderFailure.Timeout | ProviderFailure.Temporary | ProviderFailure.RateLimited |
+            ProviderFailure.Authentication | ProviderFailure.ModelRejected | ProviderFailure.ResponseTooLarge |
+            ProviderFailure.InvalidResponse | ProviderFailure.Incomplete | ProviderFailure.EmptySummary |
+            ProviderFailure.SpeechTooLong | ProviderFailure.InvalidOutput | ProviderFailure.FreshnessStale => return false,
+    }
+    openrouter.len() <= OPENROUTER_MAX_REQUEST_BYTES && anthropic.len() <= ANTHROPIC_MAX_REQUEST_BYTES
 }
 
 priv fn inputs_within_cutoff(cutoff_id: i64, inputs: Vec<BriefingInput>) -> bool {
@@ -91,6 +108,10 @@ priv fn inputs_within_cutoff(cutoff_id: i64, inputs: Vec<BriefingInput>) -> bool
 // decision: speech planning requires one globally validated result covering
 // every receipt at the finite cutoff.
 priv fn plan_reconciliation(cutoff_id: i64, inputs: Vec<BriefingInput>) -> ReconciliationPlan fails { ReconciliationFailure } {
+    plan_reconciliation_for_persona(cutoff_id, inputs, default_persona())?
+}
+
+pub fn plan_reconciliation_for_persona(cutoff_id: i64, inputs: Vec<BriefingInput>, persona: Persona) -> ReconciliationPlan fails { ReconciliationFailure } {
     if inputs.is_empty() { fail .EmptyInput }
     if !inputs_within_cutoff(cutoff_id, inputs) { fail .InvalidCutoff }
     if inputs.len() > BRIEFING_MAX_CUTOFF_INPUTS { fail .TooManyInputs }
@@ -107,7 +128,7 @@ priv fn plan_reconciliation(cutoff_id: i64, inputs: Vec<BriefingInput>) -> Recon
         let candidate: Vec<BriefingInput> = []
         for saved in current.view_of() { push_input(mut candidate, saved) }
         push_input(mut candidate, item)
-        if !current.is_empty() && (candidate.len() > BRIEFING_CHUNK_MAX_INPUTS || !chunk_request_fits(cutoff_id, candidate.clone())) {
+        if !current.is_empty() && (candidate.len() > BRIEFING_CHUNK_MAX_INPUTS || !chunk_request_fits(cutoff_id, candidate.clone(), persona)) {
             if chunks.len() >= BRIEFING_MAX_CHUNKS { fail .TooManyChunks }
             chunks.push(ReconciliationChunk { ordinal: chunks.len(), inputs: current })
             current = []
@@ -115,13 +136,73 @@ priv fn plan_reconciliation(cutoff_id: i64, inputs: Vec<BriefingInput>) -> Recon
         } else {
             current = candidate
         }
-        if current.len() == 1 && !chunk_request_fits(cutoff_id, current.clone()) { fail .UnhandleableInput }
+        if current.len() == 1 && !chunk_request_fits(cutoff_id, current.clone(), persona) { fail .UnhandleableInput }
     }
     if !current.is_empty() {
         if chunks.len() >= BRIEFING_MAX_CHUNKS { fail .TooManyChunks }
         chunks.push(ReconciliationChunk { ordinal: chunks.len(), inputs: current })
     }
     ReconciliationPlan { cutoff_id, input_count: inputs.len(), chunks }
+}
+
+// Assemble the second-pass request from validated, bounded chunk results. The
+// raw receipt bodies are not duplicated: IDs, UTC timestamps, complete source /
+// key pairs, and each chunk's fact groups and exact links are preserved. The
+// aggregate remains subject to the same request cap; if it does not fit, the
+// caller defers the entire cutoff instead of emitting partial pages.
+priv fn make_reconciliation_envelope(cutoff_id: i64, inputs: Vec<BriefingInput>, move chunks: Vec<ChunkConsolidation>)
+    -> str fails { ReconciliationFailure } {
+    make_reconciliation_envelope_for_persona(cutoff_id, inputs, chunks, default_persona())?
+}
+
+pub fn make_reconciliation_envelope_for_persona(cutoff_id: i64, inputs: Vec<BriefingInput>, move chunks: Vec<ChunkConsolidation>, persona: Persona)
+    -> str fails { ReconciliationFailure } {
+    if inputs.is_empty() || cutoff_id <= 0 || inputs.len() > BRIEFING_MAX_CUTOFF_INPUTS ||
+        chunks.is_empty() || chunks.len() > BRIEFING_MAX_CHUNKS || chunks.len() + 1u64 > BRIEFING_MAX_PROVIDER_REQUESTS {
+        fail .InvalidCutoff
+    }
+    let receipts: Vec<ReceiptIdentity> = []
+    for i in 0..inputs.len() {
+        let input = inputs[i]
+        if !valid_briefing_input(input) || input.receipt_id > cutoff_id ||
+            (i > 0 && inputs[i - 1].receipt_id >= input.receipt_id) { fail .InvalidCutoff }
+        receipts.push(ReceiptIdentity {
+            receipt_id: input.receipt_id,
+            received_ns_utc: input.received_ns_utc,
+            source: match input.source { .Some(value) => .Some(value.clone()), .None => .None },
+            key: match input.key { .Some(value) => .Some(value.clone()), .None => .None },
+        })
+    }
+    let assigned: Vec<i64> = []
+    for i in 0..chunks.len() {
+        let chunk = chunks[i]
+        if chunk.ordinal != i || chunk.groups.is_empty() || chunk.links.is_empty() { fail .InvalidCutoff }
+        for link in chunk.links.view_of() {
+            if input_index(inputs, link.receipt_id) is .None || assigned.contains(link.receipt_id) { fail .InvalidCutoff }
+            assigned.push(link.receipt_id)
+        }
+    }
+    if assigned.len() != inputs.len() { fail .InvalidCutoff }
+    for input in inputs.view_of() { if !assigned.contains(input.receipt_id) { fail .InvalidCutoff } }
+    let request = std.json.encode(ReconciliationEnvelope { cutoff_id, receipts, chunks })
+    // Validate the actual nested provider envelopes, not a generic JSON estimate.
+    // This covers provider-specific system/schema framing and model-ID headroom.
+    let model_id = "\"".repeat(256u64)
+    let _openrouter = try { make_openrouter_reconciliation_request_for_persona(model_id, request.clone(), persona)? } catch {
+        ProviderFailure.InvalidSetup | ProviderFailure.AwayOrUnknown | ProviderFailure.RequestTooLarge |
+            ProviderFailure.Timeout | ProviderFailure.Temporary | ProviderFailure.RateLimited |
+            ProviderFailure.Authentication | ProviderFailure.ModelRejected | ProviderFailure.ResponseTooLarge |
+            ProviderFailure.InvalidResponse | ProviderFailure.Incomplete | ProviderFailure.EmptySummary |
+            ProviderFailure.SpeechTooLong | ProviderFailure.InvalidOutput | ProviderFailure.FreshnessStale => fail .TooManyChunks,
+    }
+    let _anthropic = try { make_anthropic_reconciliation_request_for_persona(model_id, request.clone(), persona)? } catch {
+        ProviderFailure.InvalidSetup | ProviderFailure.AwayOrUnknown | ProviderFailure.RequestTooLarge |
+            ProviderFailure.Timeout | ProviderFailure.Temporary | ProviderFailure.RateLimited |
+            ProviderFailure.Authentication | ProviderFailure.ModelRejected | ProviderFailure.ResponseTooLarge |
+            ProviderFailure.InvalidResponse | ProviderFailure.Incomplete | ProviderFailure.EmptySummary |
+            ProviderFailure.SpeechTooLong | ProviderFailure.InvalidOutput | ProviderFailure.FreshnessStale => fail .TooManyChunks,
+    }
+    request
 }
 
 priv fn page_receipts(result: StructuredConsolidation, group_ids: Vec<str>) -> Vec<i64> {
@@ -205,7 +286,7 @@ priv fn plan_pages(cutoff_id: i64, inputs: Vec<BriefingInput>, result: Structure
     plan_pages_with_choices(cutoff_id, inputs, result, neutral_presentation_choices(result))?
 }
 
-priv fn gate_page(
+pub fn gate_page(
     page: BriefingPage,
     result: StructuredConsolidation,
     all_inputs: Vec<BriefingInput>,
@@ -386,29 +467,155 @@ test "absence pauses a page and freshness blocks matching group but not independ
     assert ready.progress[1].checked_through_id == 13
 }
 
-test "request byte cap splits transport chunks and unhandleable single input fails closed" {
-    let large_body = ""
-    for _ in 0..16000 { large_body.push("x") }
+test "accepted worst-case input fits both provider builders while oversized corrupted input is rejected" {
+    let accepted_body = "\0".repeat(MAX_TEXT_BYTES)
+    let max_metadata = "m".repeat(MAX_META_BYTES)
+    validate_request(accepted_body, .Some(max_metadata.clone()), .Some(max_metadata.clone()))?
+    let worst_case: Vec<BriefingInput> = [BriefingInput {
+        receipt_id: 9,
+        received_ns_utc: 9,
+        body: accepted_body.clone(),
+        source: .Some(max_metadata.clone()),
+        key: .Some(max_metadata.clone()),
+    }].to_vec()
+    let worst_plan = plan_reconciliation(9, worst_case)?
+    assert worst_plan.chunks.len() == 1
+    let data = encode_briefing_batch(9, worst_case)?
+    let model_id = "\"".repeat(256u64)
+    let openrouter_request = make_openrouter_structured_request(model_id, data.clone())?
+    let anthropic_request = make_anthropic_structured_request(model_id, data)?
+    assert openrouter_request.len() <= OPENROUTER_MAX_REQUEST_BYTES
+    assert anthropic_request.len() <= ANTHROPIC_MAX_REQUEST_BYTES
+
+    let large_body = "\0".repeat(MAX_TEXT_BYTES)
     let inputs: Vec<BriefingInput> = []
     for id in 1..7 {
-        inputs.push(BriefingInput { receipt_id: id.to_i64(), received_ns_utc: id.to_i64(), body: large_body.clone(), source: .None, key: .None })
+        inputs.push(BriefingInput { receipt_id: id.to_i64(), received_ns_utc: id.to_i64(),
+            body: large_body.clone(), source: .Some(max_metadata.clone()), key: .Some(max_metadata.clone()) })
     }
     let plan = plan_reconciliation(6, inputs)?
     assert plan.chunks.len() > 1
     for chunk in plan.chunks.view_of() {
-        let request = prepare_briefing_request(6, chunk.inputs.clone())?
-        assert request.len() <= BRIEFING_CHUNK_MAX_REQUEST_BYTES
+        let encoded = encode_briefing_batch(6, chunk.inputs.clone())?
+        let router = make_openrouter_structured_request("synthetic", encoded.clone())?
+        let anthropic = make_anthropic_structured_request("synthetic", encoded)?
+        assert router.len() <= OPENROUTER_MAX_REQUEST_BYTES
+        assert anthropic.len() <= ANTHROPIC_MAX_REQUEST_BYTES
     }
-    let escaped = ""
-    for _ in 0..16000 { escaped.push("\0") }
-    let impossible: Vec<BriefingInput> = [BriefingInput {
+    let corrupted_body = "x".repeat(MAX_TEXT_BYTES + 1u64)
+    let corrupted: Vec<BriefingInput> = [BriefingInput {
         receipt_id: 9,
         received_ns_utc: 9,
-        body: escaped,
-        source: .None,
-        key: .None,
+        body: corrupted_body,
+        source: .Some(max_metadata.clone()),
+        key: .Some(max_metadata),
     }].to_vec()
-    assert (try { plan_reconciliation(9, impossible)? }) is .Err(ReconciliationFailure.UnhandleableInput)
+    assert (try { plan_reconciliation(9, corrupted)? }) is .Err(ReconciliationFailure.InvalidCutoff)
+}
+
+test "maximum custom persona with worst accepted input fits both provider-specific request budgets" {
+    let prompt = "\"".repeat(PERSONA_MAX_PROMPT_BYTES)
+    let config_text = "persona = \"quoted_prompt\"\n[personas.quoted_prompt]\nsystem_prompt = ${std.json.encode(prompt)}\n"
+    let persona = parse_persona_config(config_text)?
+    assert persona.system_prompt.len() == PERSONA_MAX_PROMPT_BYTES
+    let body = "\0".repeat(MAX_TEXT_BYTES)
+    let metadata = "m".repeat(MAX_META_BYTES)
+    let inputs: Vec<BriefingInput> = [BriefingInput {
+        receipt_id: 9223372036854775807i64,
+        received_ns_utc: 9223372036854775807i64,
+        body,
+        source: .Some(metadata.clone()),
+        key: .Some(metadata),
+    }].to_vec()
+    let plan = plan_reconciliation_for_persona(9223372036854775807i64, inputs, persona)?
+    assert plan.chunks.len() == 1u64
+    let data = encode_briefing_batch(9223372036854775807i64, inputs.clone())?
+    let model_id = "\"".repeat(256u64)
+    let router = make_openrouter_structured_request_for_persona(model_id, data.clone(), persona)?
+    let anthropic = make_anthropic_structured_request_for_persona(model_id, data, persona)?
+    assert router.len() <= OPENROUTER_MAX_REQUEST_BYTES
+    assert anthropic.len() <= ANTHROPIC_MAX_REQUEST_BYTES
+    let global = make_reconciliation_envelope_for_persona(9223372036854775807i64, inputs, [ChunkConsolidation {
+        ordinal: 0,
+        groups: [FactGroup { group_id: "g", status: .Ongoing, timeline: .Ordered, claim: "synthetic issue remains open", supporting_ids: [9223372036854775807i64].to_vec() }].to_vec(),
+        links: [ReceiptLink { receipt_id: 9223372036854775807i64, relation: .Represented, group_id: "g" }].to_vec(),
+    }].to_vec(), persona)?
+    assert global.len() > 0
+}
+
+test "global reconciliation envelope preserves each exact ID and complete pair across chunks" {
+    let inputs: Vec<BriefingInput> = [
+        BriefingInput { receipt_id: 1, received_ns_utc: 101, body: "synthetic failure", source: .Some("ci"), key: .Some("release") },
+        BriefingInput { receipt_id: 2, received_ns_utc: 202, body: "synthetic unrelated", source: .Some("monitor"), key: .Some("disk") },
+        BriefingInput { receipt_id: 3, received_ns_utc: 303, body: "synthetic recovery", source: .Some("ci"), key: .Some("release") },
+    ].to_vec()
+    let chunks: Vec<ChunkConsolidation> = [
+        ChunkConsolidation {
+            ordinal: 0,
+            groups: [FactGroup { group_id: "failure", status: .Ongoing, timeline: .Ordered,
+                claim: "the release failure remains open", supporting_ids: [1i64].to_vec() }].to_vec(),
+            links: [ReceiptLink { receipt_id: 1, relation: .Represented, group_id: "failure" }].to_vec(),
+        },
+        ChunkConsolidation {
+            ordinal: 1,
+            groups: [
+                FactGroup { group_id: "disk", status: .Ongoing, timeline: .Ordered,
+                    claim: "disk remains degraded", supporting_ids: [2i64].to_vec() },
+                FactGroup { group_id: "recovery", status: .Resolved, timeline: .Ordered,
+                    claim: "the release recovered after failure", supporting_ids: [3i64].to_vec() },
+            ].to_vec(),
+            links: [
+                ReceiptLink { receipt_id: 2, relation: .Represented, group_id: "disk" },
+                ReceiptLink { receipt_id: 3, relation: .Represented, group_id: "recovery" },
+            ].to_vec(),
+        },
+    ].to_vec()
+    let encoded = make_reconciliation_envelope(3, inputs, chunks.clone())?
+    let decoded = std.json.decode<ReconciliationEnvelope>(encoded)?
+    assert decoded.cutoff_id == 3
+    assert decoded.receipts.len() == 3
+    assert decoded.receipts[0].receipt_id == 1 && decoded.receipts[0].received_ns_utc == 101
+    assert decoded.receipts[0].source == .Some("ci") && decoded.receipts[0].key == .Some("release")
+    assert decoded.receipts[1].source == .Some("monitor") && decoded.receipts[1].key == .Some("disk")
+    assert decoded.receipts[2].receipt_id == 3 && decoded.receipts[2].key == .Some("release")
+    assert decoded.chunks[0].links[0].receipt_id == 1
+    assert decoded.chunks[1].links[1].receipt_id == 3
+    assert (try { make_reconciliation_envelope(3, inputs, [chunks[1].clone()].to_vec())? }) is .Err(ReconciliationFailure.InvalidCutoff)
+    let duplicate_chunk: Vec<ChunkConsolidation> = [chunks[0].clone(), ChunkConsolidation {
+        ordinal: 1,
+        groups: [FactGroup { group_id: "duplicate", status: .Ongoing, timeline: .Ordered,
+            claim: "duplicate assignment", supporting_ids: [2i64].to_vec() }].to_vec(),
+        links: [ReceiptLink { receipt_id: 1, relation: .Represented, group_id: "duplicate" }].to_vec(),
+    }].to_vec()
+    assert (try { make_reconciliation_envelope(3, inputs, duplicate_chunk)? }) is .Err(ReconciliationFailure.InvalidCutoff)
+}
+
+test "global reconciliation provider envelopes defer an over-budget aggregate rather than truncating it" {
+    let long_claim = "x".repeat(BRIEFING_MAX_SPEECH_BYTES)
+    let inputs: Vec<BriefingInput> = []
+    let first_groups: Vec<FactGroup> = []
+    let first_links: Vec<ReceiptLink> = []
+    let second_groups: Vec<FactGroup> = []
+    let second_links: Vec<ReceiptLink> = []
+    let group_count: u64 = 64
+    for id in 1..(group_count + 1u64) {
+        inputs.push(BriefingInput { receipt_id: id.to_i64(), received_ns_utc: id.to_i64(),
+            body: "synthetic", source: .Some("monitor"), key: .Some("item-${id}") })
+        let group = FactGroup { group_id: "g${id}", status: .Ongoing, timeline: .Ordered,
+            claim: long_claim.clone(), supporting_ids: [id.to_i64()].to_vec() }
+        if id <= group_count / 2u64 {
+            first_groups.push(group)
+            first_links.push(ReceiptLink { receipt_id: id.to_i64(), relation: .Represented, group_id: "g${id}" })
+        } else {
+            second_groups.push(group)
+            second_links.push(ReceiptLink { receipt_id: id.to_i64(), relation: .Represented, group_id: "g${id}" })
+        }
+    }
+    let chunks: Vec<ChunkConsolidation> = [
+        ChunkConsolidation { ordinal: 0, groups: first_groups, links: first_links },
+        ChunkConsolidation { ordinal: 1, groups: second_groups, links: second_links },
+    ].to_vec()
+    assert (try { make_reconciliation_envelope(group_count.to_i64(), inputs, chunks)? }) is .Err(ReconciliationFailure.TooManyChunks)
 }
 
 test "a group over page speech bounds is blocked without blocking independent groups" {

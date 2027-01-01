@@ -15,12 +15,14 @@ the persona or interprets facts correctly.
 
 ## Credentialed procedure (manual only)
 
-No provider call is wired to the worker, and this repository has no 05c evaluation CLI. If live
-evaluation is scheduled, first review a temporary same-package Blood harness (not committed) that
-constructs the provider's structured consolidation response, validates it with
-`decode_consolidation`, requests a typed `PresentationChoices` object, and renders through
-`render_persona_briefing_with_budget` (or the page planner for paged output). Never use `worker` as a
-model harness: it remains disconnected, presence-unsupported, and playback-unverified.
+Provider request construction and presentation are implemented behind the worker's typed provider
+boundary. Production still binds hard-Unknown presence and `SystemDeliveryUnavailable`, so it cannot
+make a provider request or play audio. This repository has no live-evaluation CLI. If live evaluation
+is scheduled, first review a temporary same-package Blood harness (not committed) that constructs the
+provider's structured consolidation response, validates it with `decode_consolidation`, requests a
+typed `PresentationChoices` object, and renders through the code-owned page planner. The harness must
+be reviewed to confirm it uses synthetic inputs only and does not use `worker`, which remains
+presence-unsupported and playback-unverified in production.
 
 1. Pin and record the provider, exact model ID, date, fixture-file commit, and repeat count. Use a
    credential from a private environment variable in the external harness only. Do not place keys or
@@ -30,10 +32,11 @@ model harness: it remains disconnected, presence-unsupported, and playback-unver
    ordering/recovery case three fresh times with its named custom multiline `system_prompt`; do not
    change the prompt between repeats. Include the delayed/uncertain and injection cases at least once
    per preset and custom persona.
-3. Keep the selected persona instruction in the provider system payload. Keep complete receipt data
-   and already-validated `FactGroups` in separate user/data payloads. Reject malformed consolidation,
-   unknown/duplicate/missing presentation group IDs, unsupported style enums, and any free-text rewrite
-   rather than attempting to repair model output.
+3. Keep the selected persona instruction in the provider system payload on chunk, global
+   reconciliation, and presentation requests. Keep receipt data and already-validated `FactGroups` in
+   separate user/data payloads. Reject malformed consolidation, unknown/duplicate/missing presentation
+   group IDs, unsupported style enums, extra presentation fields, and any free-text rewrite rather
+   than attempting to repair model output.
 4. Evaluate final rendered speech against required and forbidden claims, not exact wording. Confirm
    every required group and its fixed status remains, presentation changes only permitted order/style,
    and output is within the same speech budget. Record only content-free case pass counts and limits.
@@ -43,4 +46,4 @@ model harness: it remains disconnected, presence-unsupported, and playback-unver
 
 | Provider | Exact model ID | Date | Persona/case passes | Limitations |
 | --- | --- | --- | --- | --- |
-| Not run | Not selected | Not run | Not run | No credentials or live provider evaluation; worker/provider/audio paths remain disconnected |
+| Not run | Not selected | Not run | Not run | No credentials or live provider evaluation; production presence is hard-Unknown and delivery is unavailable |

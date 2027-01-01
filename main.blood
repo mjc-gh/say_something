@@ -3,7 +3,7 @@ namespace say_something
 enum Command {
     Push { stdin: bool, body: Option<str>, source: Option<str>, key: Option<str> },
     Status { ids: bool },
-    Worker,
+    Worker { reset_terminal: bool },
     Discard { ids: Vec<i64> },
     History { limit: u64, clear: bool },
 }
@@ -34,7 +34,10 @@ fn parse_command(args: Vec<str>) -> Command fails { AppError } {
         if args.len() == 2 && args[1] == "--ids" { return Command.Status { ids: true } }
         fail .Usage
     }
-    if args.len() == 1 && args[0] == "worker" { return Command.Worker }
+    if args.len() == 1 && args[0] == "worker" { return Command.Worker { reset_terminal: false } }
+    if args.len() == 2 && args[0] == "worker" && args[1] == "--reset-terminal" {
+        return Command.Worker { reset_terminal: true }
+    }
     if args.len() >= 2 && args[0] == "discard" {
         let ids: Vec<i64> = []
         for i in 1..args.len() {
@@ -96,7 +99,8 @@ fn read_stdin() -> str needs { std.sys.Stdio } fails { AppError } {
     try { bytes.to_str()? } catch { _ => fail .InvalidUtf8 }
 }
 
-fn write_status(snapshot: QueueSnapshot, wall_now_ns: i64, window: i64, show_ids: bool) needs { std.sys.Stdio } fails { AppError } {
+fn write_status(snapshot: QueueSnapshot, wall_now_ns: i64, window: i64, show_ids: bool, blockage: Option<WorkerBlockage>)
+    needs { std.sys.Stdio } fails { AppError } {
     if show_ids {
         let ids = ""
         for i in 0..snapshot.receipts.len() {
@@ -108,14 +112,47 @@ fn write_status(snapshot: QueueSnapshot, wall_now_ns: i64, window: i64, show_ids
     }
     if snapshot.count == 0 {
         let _ = try { std.sys.Stdio.write_out("pending: 0\nestimated_eligibility_seconds: none\n")? } catch { _ => fail .Storage }
+        write_worker_status(snapshot, blockage, wall_now_ns)?
         return
     }
     let .Some(received) = snapshot.head_received_ns else { fail .Storage }
     let remaining = estimated_remaining_seconds(received, wall_now_ns, window)
     let _ = try { std.sys.Stdio.write_out("pending: ${snapshot.count}\nestimated_eligibility_seconds: ${remaining}\n")? } catch { _ => fail .Storage }
+    write_worker_status(snapshot, blockage, wall_now_ns)?
 }
 
-fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, ClockSource, QueueStore, PresenceService }
+fn write_worker_status(snapshot: QueueSnapshot, blockage: Option<WorkerBlockage>, now_ns: i64)
+    needs { std.sys.Stdio } fails { AppError } {
+    let .Some(record) = blockage else {
+        let _ = try { std.sys.Stdio.write_out("worker_heartbeat: none\nlast_worker_blocked_reason: none\nblocked_reason: none\naffected_pending_ids: \n")? } catch { _ => fail .Storage }
+        return
+    }
+    let heartbeat_age = std.i64.saturating_sub(now_ns, record.updated_ns)
+    let heartbeat_fresh = now_ns >= record.updated_ns && heartbeat_age <= WORKER_STATUS_STALE_NS
+    let stored_reason = worker_block_reason_text(record.reason)
+    let last_reason = match record.reason {
+        WorkerBlockReason.PresenceAway => "presence_away,playback_unverified",
+        WorkerBlockReason.PresenceUnknown => "presence_unknown,playback_unverified",
+        WorkerBlockReason.PlaybackUnavailable => "playback_unverified",
+        _ => stored_reason,
+    }
+    let reason = if heartbeat_fresh { last_reason } else { "stale_record" }
+    let ids = ""
+    for receipt in snapshot.receipts.view_of() {
+        if record.affected_ids.contains(receipt.receipt_id) {
+            if !ids.is_empty() { ids.push(",") }
+            ids.push(std.text.show(receipt.receipt_id))
+        }
+    }
+    let heartbeat = if heartbeat_fresh { "recent (running not proven)" } else { "stale_or_stopped" }
+    let _ = try {
+        std.sys.Stdio.write_out(
+            "worker_heartbeat: ${heartbeat}\nlast_worker_blocked_reason: ${last_reason}\nblocked_reason: ${reason}\naffected_pending_ids: ${ids}\n",
+        )?
+    } catch { _ => fail .Storage }
+}
+
+fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, ClockSource, QueueStore, WorkerClock, WorkerPresence, DeliverySpeaker, WorkerQueueHook, OpenRouterCredential, OpenRouterTransport, AnthropicCredential, AnthropicTransport }
     fails { AppError } {
     let args = decode_args(std.os.args_bytes())?
     let command = parse_command(args)?
@@ -126,20 +163,22 @@ fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.
     match command {
         .Status { ids } => {
             let snapshot = QueueStore.snapshot(state_dir, .None)?
-            write_status(snapshot, ClockSource.wall_ns(), window, ids)?
-            if !ids { write_block_reason(snapshot, PresenceService.probe(DEFAULT_IDLE_THRESHOLD_SECONDS))? }
+            let blockage: Option<WorkerBlockage> = if ids { .None } else { QueueStore.read_worker_blockage(state_dir)? }
+            write_status(snapshot, ClockSource.wall_ns(), window, ids, blockage)?
         }
-        .Worker => {
+        .Worker { reset_terminal } => {
             let worker_lock = acquire_worker_lock()?
             defer std.sys.Fs.Lock.release(move worker_lock)
+            let previous_blockage = QueueStore.read_worker_blockage(state_dir)?
+            let previous_blockage: Option<WorkerBlockage> = if reset_terminal {
+                if !(previous_blockage is .Some(record) && worker_reason_is_terminal(record.reason)) { fail .Usage }
+                QueueStore.clear_worker_blockage(state_dir)?
+                .None
+            } else { previous_blockage }
             // Retention is upkeep, independent of the opt-in recording switch.
             expire_history_sqlite(state_dir, ClockSource.wall_ns(), history_config.retention_days)?
-            let snapshot = QueueStore.snapshot(state_dir, .None)?
-            let result = PresenceService.probe(DEFAULT_IDLE_THRESHOLD_SECONDS)
-            // Native probes and playback are deliberately unsupported until live acceptance.
-            // The worker cannot reach the speaker on this build, even if the provider changes.
-            let _ = result
-            write_block_reason(snapshot, result)?
+            let idle_threshold = load_idle_threshold_seconds(config_dir)?
+            run_live_worker(state_dir, config_dir, window.to_u64() * NANOSECONDS_PER_MINUTE, history_config, idle_threshold, previous_blockage)?
         }
         .Discard { ids } => {
             let .Some(uid) = std.os.current_euid() else { fail .Storage }
@@ -175,22 +214,6 @@ fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.
             let _receipt_id = QueueStore.enqueue(state_dir, text, source, key)?
         }
     }
-}
-
-fn write_block_reason(snapshot: QueueSnapshot, presence: PresenceResult) needs { std.sys.Stdio } fails { AppError } {
-    let ids = ""
-    for i in 0..snapshot.receipts.len() {
-        if i > 0 { ids.push(",") }
-        ids.push(std.text.show(snapshot.receipts[i].receipt_id))
-    }
-    let reason = if presence_permits_delivery(presence) {
-        "playback_unverified"
-    } else {
-        "presence_unsupported,playback_unverified"
-    }
-    let _ = try {
-        std.sys.Stdio.write_out("blocked_reason: ${reason}\nblocked_ids: ${ids}\n")?
-    } catch { _ => fail .Storage }
 }
 
 fn worker_lock_dir_for(parent: str, uid: u32) -> str {
@@ -250,7 +273,9 @@ fn acquire_worker_lock_at(parent: str, uid: u32) -> std.sys.Fs.Lock
     needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { AppError } {
     let path = worker_lock_path_for(parent, uid)
     ensure_worker_lock_sentinel(parent, uid)?
-    try { std.sys.Fs.lock_path_within(path, std.time.millis(3000))? } catch { _ => fail .Storage }
+    try { std.sys.Fs.lock_path_within(path, std.time.millis(3000))? } catch {
+        error => if error.kind is .TimedOut { fail .WorkerRunning } else { fail .Storage },
+    }
 }
 
 fn try_acquire_worker_lock_at(parent: str, uid: u32) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.FsSys } fails { AppError } {
@@ -277,7 +302,7 @@ fn acquire_worker_lock() -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.FsSys, s
 
 fn report_failure(failure: AppError) -> u8 needs { std.sys.Stdio } {
     let message = match failure {
-        AppError.Usage => "usage: say_something push [--stdin | --] [--source SOURCE --key KEY] TEXT | status [--ids] | worker | discard ID... | history [--limit 1..100 | --clear]\n",
+        AppError.Usage => "usage: say_something push [--stdin | --] [--source SOURCE --key KEY] TEXT | status [--ids] | worker [--reset-terminal] | discard ID... | history [--limit 1..100 | --clear]\n",
         AppError.InvalidUtf8 => "say_something: input must be valid UTF-8\n",
         AppError.TooLong => "say_something: input exceeds the 16384-byte or metadata limit\n",
         AppError.Empty => "say_something: input must contain non-whitespace text\n",
@@ -287,14 +312,19 @@ fn report_failure(failure: AppError) -> u8 needs { std.sys.Stdio } {
         AppError.Storage => "say_something: private queue state is unavailable or could not be committed\n",
         AppError.StdinRead => "say_something: could not read standard input\n",
         AppError.MissingReceipt => "say_something: one or more receipt IDs are not pending; nothing was discarded\n",
-        AppError.WorkerRunning => "say_something: worker is running; stop it before discarding updates\n",
+        AppError.WorkerRunning => "say_something: worker is running; stop it before starting another worker or discarding updates\n",
     }
     std.sys.Stdio.eprintln(message)
     1
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, SystemClock, SqliteQueue, SystemPresence } {
+    provide {
+        std.sys.Host, std.sys.FsSys, SystemClock, SqliteQueue, SystemPresence,
+        SystemWorkerPresence, SystemWorkerClock, SystemDeliveryUnavailable, NoWorkerQueueHook,
+        SystemOpenRouterCredential, SystemOpenRouterTransport,
+        SystemAnthropicCredential, SystemAnthropicTransport,
+    } {
         try {
             execute()?
             0
@@ -323,7 +353,9 @@ test "push parses stdin and status and rejects conflicting forms" {
     let duplicate: Vec<str> = ["discard", "1", "1"].to_vec()
     assert (try { parse_command(duplicate)? }) is .Err(AppError.Usage)
     let worker: Vec<str> = ["worker"].to_vec()
-    assert parse_command(worker)? is Command.Worker
+    assert parse_command(worker)? is Command.Worker { reset_terminal: false }
+    let reset_worker: Vec<str> = ["worker", "--reset-terminal"].to_vec()
+    assert parse_command(reset_worker)? is Command.Worker { reset_terminal: true }
     let history: Vec<str> = ["history"].to_vec()
     assert parse_command(history)? is Command.History { limit: 20, clear: false }
     let limited: Vec<str> = ["history", "--limit", "100"].to_vec()
@@ -334,6 +366,8 @@ test "push parses stdin and status and rejects conflicting forms" {
     assert (try { parse_command(bad_history)? }) is .Err(AppError.Usage)
     let conflict: Vec<str> = ["push", "--stdin", "text"].to_vec()
     assert (try { parse_command(conflict)? }) is .Err(AppError.Usage)
+    let persona_on_push: Vec<str> = ["push", "--persona", "jarvis", "text"].to_vec()
+    assert (try { parse_command(persona_on_push)? }) is .Err(AppError.Usage)
     let missing_pair: Vec<str> = ["push", "--source", "ci", "text"].to_vec()
     assert (try { parse_command(missing_pair)? }) is .Err(AppError.Metadata)
 }

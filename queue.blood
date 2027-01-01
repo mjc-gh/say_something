@@ -5,6 +5,7 @@ const MAX_META_BYTES: u64 = 128
 const MAX_ENTRY_BYTES: u64 = 16640
 const MAX_QUEUE_ITEMS: i64 = 1000
 const MAX_QUEUE_BYTES: i64 = 1048576
+const MAX_WORKER_SNAPSHOT_RECEIPTS: u64 = 16
 const DEFAULT_WINDOW_MINUTES: i64 = 5
 const MIN_WINDOW_MINUTES: i64 = 1
 const MAX_WINDOW_MINUTES: i64 = 15
@@ -12,6 +13,8 @@ const NANOSECONDS_PER_SECOND: u64 = 1000000000
 const NANOSECONDS_PER_MINUTE: u64 = 60000000000
 const WRITER_WAIT_MILLISECONDS: i64 = 3000
 const DEFAULT_IDLE_THRESHOLD_SECONDS: u64 = 120
+const MIN_IDLE_THRESHOLD_MINUTES: i64 = 1
+const MAX_IDLE_THRESHOLD_MINUTES: i64 = 15
 const CONFIG_MAX_BYTES: u64 = 32768
 const PRIVATE_FILE_MODE: u32 = 0o600
 const FILE_MODE_MASK: u32 = 0o777
@@ -94,21 +97,50 @@ layer MonotonicDeadlinePolicy: DeadlinePolicy needs { ClockSource } {
 service QueueStore {
     fn enqueue(state_dir: str, body: str, source: Option<str>, key: Option<str>) -> i64 fails { AppError }
     fn snapshot(state_dir: str, cutoff_id: Option<i64>) -> QueueSnapshot fails { AppError }
+    fn worker_snapshot(state_dir: str, cutoff_id: Option<i64>) -> QueueSnapshot fails { AppError }
+    fn delivery_snapshot(state_dir: str, cutoff_id: Option<i64>) -> QueueSnapshot fails { AppError }
     fn discard(state_dir: str, ids: Vec<i64>) fails { AppError }
     fn complete_delivery(state_dir: str, final_text: str, ids: Vec<i64>, history_config: HistoryConfig) fails { AppError }
+    fn write_worker_blockage(state_dir: str, reason: WorkerBlockReason, ids: Vec<i64>, updated_ns: i64) fails { AppError }
+    fn read_worker_blockage(state_dir: str) -> Option<WorkerBlockage> fails { AppError }
+    fn clear_worker_blockage(state_dir: str) fails { AppError }
 }
 
 @derive(Copy, Show)
 enum PresenceResult { Present, Away, Unknown }
 
+@derive(Copy, Show, std.Eq)
+enum WorkerBlockReason {
+    Collecting,
+    PresenceAway,
+    PresenceUnknown,
+    PlaybackUnavailable,
+    RetryWaiting,
+    BriefingTooLarge,
+    ChildUnreaped,
+    CancelCleanupFailed,
+    RetryExhausted,
+    ProviderSetupInvalid,
+    ProviderAuthenticationRejected,
+    ProviderModelRejected,
+    ProviderRequestTooLarge,
+    ProviderOutputInvalid,
+    FreshnessUnstable,
+}
+
+struct WorkerBlockage {
+    reason: WorkerBlockReason,
+    updated_ns: i64,
+    affected_ids: Vec<i64>,
+}
+
 service PresenceService {
     fn probe(idle_threshold_seconds: u64) -> PresenceResult
 }
 
-layer SystemPresence: PresenceService {
+layer SystemPresence: PresenceService needs { MacPresenceSys } {
     fn probe(idle_threshold_seconds: u64) -> PresenceResult {
-        let _threshold = idle_threshold_seconds
-        PresenceResult.Unknown
+        system_presence_probe(idle_threshold_seconds)
     }
 }
 
@@ -139,6 +171,14 @@ layer SqliteQueue: QueueStore needs { std.sys.Fs, std.sys.Clock, ClockSource } {
         snapshot_sqlite(state_dir, cutoff_id)?
     }
 
+    fn worker_snapshot(state_dir: str, cutoff_id: Option<i64>) -> QueueSnapshot fails { AppError } {
+        snapshot_sqlite_bounded(state_dir, cutoff_id, MAX_WORKER_SNAPSHOT_RECEIPTS)?
+    }
+
+    fn delivery_snapshot(state_dir: str, cutoff_id: Option<i64>) -> QueueSnapshot fails { AppError } {
+        snapshot_sqlite(state_dir, cutoff_id)?
+    }
+
     fn discard(state_dir: str, ids: Vec<i64>) fails { AppError } {
         discard_sqlite(state_dir, ids)?
     }
@@ -147,6 +187,18 @@ layer SqliteQueue: QueueStore needs { std.sys.Fs, std.sys.Clock, ClockSource } {
         // This transaction API is deliberately not called by the worker until successful,
         // cancellable playback has a live-verified integration.
         complete_delivery_sqlite(state_dir, final_text, ids, history_config.enabled)?
+    }
+
+    fn write_worker_blockage(state_dir: str, reason: WorkerBlockReason, ids: Vec<i64>, updated_ns: i64) fails { AppError } {
+        write_worker_blockage_sqlite(state_dir, reason, ids, updated_ns)?
+    }
+
+    fn read_worker_blockage(state_dir: str) -> Option<WorkerBlockage> fails { AppError } {
+        read_worker_blockage_sqlite(state_dir)?
+    }
+
+    fn clear_worker_blockage(state_dir: str) fails { AppError } {
+        clear_worker_blockage_sqlite(state_dir)?
     }
 }
 
@@ -180,6 +232,19 @@ fn parse_batch_window(text: str) -> i64 fails { AppError } {
     }
     if value < MIN_WINDOW_MINUTES || value > MAX_WINDOW_MINUTES { fail .Config }
     value
+}
+
+fn parse_idle_threshold_seconds(text: str) -> u64 fails { AppError } {
+    let root = try { toml.parse(text)? } catch { _ => fail .Config }
+    let minutes = match root.get("idle_threshold_minutes") {
+        .Some(toml.Value.Int { v }) => v,
+        .Some(_) => fail .Config,
+        .None => 2,
+    }
+    if minutes < MIN_IDLE_THRESHOLD_MINUTES || minutes > MAX_IDLE_THRESHOLD_MINUTES {
+        fail .Config
+    }
+    minutes.to_u64() * 60u64
 }
 
 fn remaining_window_ns(received_ns: i64, wall_now_ns: i64, window_ns: u64) -> u64 {
@@ -325,6 +390,32 @@ fn load_batch_window(config_dir: str) -> i64 needs { std.sys.Fs } fails { AppErr
     parse_batch_window(text)?
 }
 
+fn load_idle_threshold_seconds(config_dir: str) -> u64 needs { std.sys.Fs } fails { AppError } {
+    let path = std.path.join(config_dir, "config.toml")
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => fail .Config }
+    if !exists { return DEFAULT_IDLE_THRESHOLD_SECONDS }
+    let stat = try { std.sys.Fs.lstat(path)? } catch { _ => fail .Config }
+    if stat.kind != .File { fail .Config }
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, CONFIG_MAX_BYTES)? } catch { _ => fail .Config }
+    let text = try { bytes.to_str()? } catch { _ => fail .Config }
+    parse_idle_threshold_seconds(text)?
+}
+
+test "idle threshold config defaults and validates bounded integer minutes" {
+    assert parse_idle_threshold_seconds("")? == 120u64
+    assert parse_idle_threshold_seconds("idle_threshold_minutes = 1\n")? == 60u64
+    assert parse_idle_threshold_seconds("idle_threshold_minutes = 15\n")? == 900u64
+    for text in [
+        "idle_threshold_minutes = 0\n",
+        "idle_threshold_minutes = 16\n",
+        "idle_threshold_minutes = 2.5\n",
+        "idle_threshold_minutes = \"2\"\n",
+        "idle_threshold_minutes = nope\n",
+    ] {
+        assert (try { parse_idle_threshold_seconds(text)? }) is .Err(AppError.Config)
+    }
+}
+
 fn row_integer(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 fails { AppError } {
     let .Some(value) = rows.cell(row, column) else { fail .Storage }
     match value.as_i64() {
@@ -361,8 +452,144 @@ fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { AppError
         db.transaction_immediate(|mut tx: bsqlite.Database| {
             let _ = tx.exec("CREATE TABLE IF NOT EXISTS pending (receipt_id INTEGER PRIMARY KEY AUTOINCREMENT, received_ns INTEGER NOT NULL, body TEXT NOT NULL, source TEXT, item_key TEXT)")?
             let _ = tx.exec("CREATE TABLE IF NOT EXISTS spoken_history (history_id INTEGER PRIMARY KEY AUTOINCREMENT, completed_ns INTEGER NOT NULL, final_text TEXT NOT NULL)")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS worker_blockage (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), reason TEXT NOT NULL CHECK(reason IN ('collecting', 'presence_away', 'presence_unknown', 'playback_unavailable', 'retry_waiting', 'briefing_too_large', 'child_unreaped', 'cancel_cleanup_failed', 'retry_exhausted', 'provider_setup_invalid', 'provider_authentication_rejected', 'provider_model_rejected', 'provider_request_too_large', 'provider_output_invalid', 'freshness_unstable')), updated_ns INTEGER NOT NULL, affected_ids TEXT NOT NULL CHECK(length(affected_ids) <= 319))")?
+            let blockage_schema = tx.query_params("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'worker_blockage'", [])?
+            if !row_text(blockage_schema, 0, 0)?.contains("freshness_unstable") {
+                let _ = tx.exec("ALTER TABLE worker_blockage RENAME TO worker_blockage_legacy")?
+                let _ = tx.exec("CREATE TABLE worker_blockage (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), reason TEXT NOT NULL CHECK(reason IN ('collecting', 'presence_away', 'presence_unknown', 'playback_unavailable', 'retry_waiting', 'briefing_too_large', 'child_unreaped', 'cancel_cleanup_failed', 'retry_exhausted', 'provider_setup_invalid', 'provider_authentication_rejected', 'provider_model_rejected', 'provider_request_too_large', 'provider_output_invalid', 'freshness_unstable')), updated_ns INTEGER NOT NULL, affected_ids TEXT NOT NULL CHECK(length(affected_ids) <= 319))")?
+                let _ = tx.exec("INSERT INTO worker_blockage(singleton, reason, updated_ns, affected_ids) SELECT singleton, reason, updated_ns, affected_ids FROM worker_blockage_legacy")?
+                let _ = tx.exec("DROP TABLE worker_blockage_legacy")?
+            }
         })?
     } catch { _ => fail .Storage }
+}
+
+fn worker_block_reason_text(reason: WorkerBlockReason) -> str {
+    match reason {
+        WorkerBlockReason.Collecting => "collecting",
+        WorkerBlockReason.PresenceAway => "presence_away",
+        WorkerBlockReason.PresenceUnknown => "presence_unknown",
+        WorkerBlockReason.PlaybackUnavailable => "playback_unavailable",
+        WorkerBlockReason.RetryWaiting => "retry_waiting",
+        WorkerBlockReason.BriefingTooLarge => "briefing_too_large",
+        WorkerBlockReason.ChildUnreaped => "child_unreaped",
+        WorkerBlockReason.CancelCleanupFailed => "cancel_cleanup_failed",
+        WorkerBlockReason.RetryExhausted => "retry_exhausted",
+        WorkerBlockReason.ProviderSetupInvalid => "provider_setup_invalid",
+        WorkerBlockReason.ProviderAuthenticationRejected => "provider_authentication_rejected",
+        WorkerBlockReason.ProviderModelRejected => "provider_model_rejected",
+        WorkerBlockReason.ProviderRequestTooLarge => "provider_request_too_large",
+        WorkerBlockReason.ProviderOutputInvalid => "provider_output_invalid",
+        WorkerBlockReason.FreshnessUnstable => "freshness_unstable",
+    }
+}
+
+fn worker_block_reason_from_text(text: str) -> WorkerBlockReason fails { AppError } {
+    match text {
+        "collecting" => WorkerBlockReason.Collecting,
+        "presence_away" => WorkerBlockReason.PresenceAway,
+        "presence_unknown" => WorkerBlockReason.PresenceUnknown,
+        "playback_unavailable" => WorkerBlockReason.PlaybackUnavailable,
+        "retry_waiting" => WorkerBlockReason.RetryWaiting,
+        "briefing_too_large" => WorkerBlockReason.BriefingTooLarge,
+        "child_unreaped" => WorkerBlockReason.ChildUnreaped,
+        "cancel_cleanup_failed" => WorkerBlockReason.CancelCleanupFailed,
+        "retry_exhausted" => WorkerBlockReason.RetryExhausted,
+        "provider_setup_invalid" => WorkerBlockReason.ProviderSetupInvalid,
+        "provider_authentication_rejected" => WorkerBlockReason.ProviderAuthenticationRejected,
+        "provider_model_rejected" => WorkerBlockReason.ProviderModelRejected,
+        "provider_request_too_large" => WorkerBlockReason.ProviderRequestTooLarge,
+        "provider_output_invalid" => WorkerBlockReason.ProviderOutputInvalid,
+        "freshness_unstable" => WorkerBlockReason.FreshnessUnstable,
+        _ => fail .Storage,
+    }
+}
+
+fn worker_block_ids_text(ids: Vec<i64>) -> str fails { AppError } {
+    if ids.len() > MAX_WORKER_SNAPSHOT_RECEIPTS { fail .Storage }
+    let text = ""
+    for i in 0..ids.len() {
+        if ids[i] <= 0 { fail .Storage }
+        for j in 0..i { if ids[i] == ids[j] { fail .Storage } }
+        if i > 0 { text.push(",") }
+        text.push(std.text.show(ids[i]))
+    }
+    if text.len() > 319u64 { fail .Storage }
+    text
+}
+
+fn worker_block_ids_from_text(text: str) -> Vec<i64> fails { AppError } {
+    if text.len() > 319u64 { fail .Storage }
+    let ids: Vec<i64> = []
+    if text.is_empty() { return ids }
+    let parts = text.split(",")
+    if parts.len() > MAX_WORKER_SNAPSHOT_RECEIPTS { fail .Storage }
+    for part in parts.view_of() {
+        let id = try { std.num.parse_i64(part)? } catch { _ => fail .Storage }
+        if id <= 0 || ids.contains(id) { fail .Storage }
+        ids.push(id)
+    }
+    ids
+}
+
+fn write_worker_blockage_sqlite(state_dir: str, reason: WorkerBlockReason, ids: Vec<i64>, updated_ns: i64)
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let ids_text = worker_block_ids_text(ids)?
+    let lock_path = std.path.join(state_dir, "queue.writer.lock")
+    secure_writer_sentinel(state_dir)?
+    let writer_lock = try { std.sys.Fs.lock_path_within(lock_path, std.time.millis(WRITER_WAIT_MILLISECONDS))? } catch { _ => fail .Storage }
+    defer std.sys.Fs.Lock.release(move writer_lock)
+    secure_database_files(state_dir, true)?
+    let db = make_database(state_dir)?
+    defer bsqlite.Database.close(move db)
+    ensure_schema(mut db)?
+    let _ = try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| {
+            tx.exec_params(
+                "INSERT INTO worker_blockage(singleton, reason, updated_ns, affected_ids) VALUES(1, ?, ?, ?) ON CONFLICT(singleton) DO UPDATE SET reason = excluded.reason, updated_ns = excluded.updated_ns, affected_ids = excluded.affected_ids",
+                [bsqlite.OwnedVal.text(worker_block_reason_text(reason)), bsqlite.OwnedVal.Int(updated_ns), bsqlite.OwnedVal.text(ids_text)],
+            )?
+        })?
+    } catch { _ => fail .Storage }
+}
+
+fn read_worker_blockage_sqlite(state_dir: str) -> Option<WorkerBlockage>
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db_path = std.path.join(state_dir, "queue.sqlite")
+    let exists = try { std.sys.Fs.exists(db_path)? } catch { _ => fail .Storage }
+    if !exists { return .None }
+    let lock_path = std.path.join(state_dir, "queue.writer.lock")
+    secure_writer_sentinel(state_dir)?
+    let reader_lock = try { std.sys.Fs.lock_path_within(lock_path, std.time.millis(WRITER_WAIT_MILLISECONDS), .Shared)? } catch { _ => fail .Storage }
+    defer std.sys.Fs.Lock.release(move reader_lock)
+    secure_database_files(state_dir, false)?
+    let db = try { bsqlite.Database.open(db_path)? } catch { _ => fail .Storage }
+    defer bsqlite.Database.close(move db)
+    let table_rows = try { db.query_params("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'worker_blockage'", [])? } catch { _ => fail .Storage }
+    if row_integer(table_rows, 0, 0)? == 0 { return .None }
+    let rows = try { db.query_params("SELECT reason, updated_ns, affected_ids FROM worker_blockage WHERE singleton = 1", [])? } catch { _ => fail .Storage }
+    if rows.len() == 0u64 { return .None }
+    if rows.len() != 1u64 { fail .Storage }
+    .Some(WorkerBlockage {
+        reason: worker_block_reason_from_text(row_text(rows, 0, 0)?)?,
+        updated_ns: row_integer(rows, 0, 1)?,
+        affected_ids: worker_block_ids_from_text(row_text(rows, 0, 2)?)?,
+    })
+}
+
+fn clear_worker_blockage_sqlite(state_dir: str) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db_path = std.path.join(state_dir, "queue.sqlite")
+    let exists = try { std.sys.Fs.exists(db_path)? } catch { _ => fail .Storage }
+    if !exists { return }
+    let lock_path = std.path.join(state_dir, "queue.writer.lock")
+    secure_writer_sentinel(state_dir)?
+    let writer_lock = try { std.sys.Fs.lock_path_within(lock_path, std.time.millis(WRITER_WAIT_MILLISECONDS))? } catch { _ => fail .Storage }
+    defer std.sys.Fs.Lock.release(move writer_lock)
+    secure_database_files(state_dir, false)?
+    let db = make_database(state_dir)?
+    defer bsqlite.Database.close(move db)
+    ensure_schema(mut db)?
+    let _ = try { db.exec("DELETE FROM worker_blockage WHERE singleton = 1")? } catch { _ => fail .Storage }
 }
 
 fn queue_usage(mut db: bsqlite.Database) -> (i64, i64) needs { std.sys.Fs } fails { AppError } {
@@ -414,6 +641,17 @@ fn enqueue_sqlite(state_dir: str, body: str, source: Option<str>, key: Option<st
 }
 
 fn snapshot_sqlite(state_dir: str, cutoff_id: Option<i64>) -> QueueSnapshot needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    snapshot_sqlite_with_limit(state_dir, cutoff_id, .None)?
+}
+
+fn snapshot_sqlite_bounded(state_dir: str, cutoff_id: Option<i64>, limit: u64) -> QueueSnapshot
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if limit == 0u64 { fail .Usage }
+    snapshot_sqlite_with_limit(state_dir, cutoff_id, .Some(limit))?
+}
+
+priv fn snapshot_sqlite_with_limit(state_dir: str, cutoff_id: Option<i64>, limit: Option<u64>)
+    -> QueueSnapshot needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     secure_writer_sentinel(state_dir)?
     let lock_path = std.path.join(state_dir, "queue.writer.lock")
     let reader_lock = try {
@@ -428,17 +666,26 @@ fn snapshot_sqlite(state_dir: str, cutoff_id: Option<i64>) -> QueueSnapshot need
     }
     let db = try { bsqlite.Database.open(path)? } catch { _ => fail .Storage }
     defer bsqlite.Database.close(move db)
-    let rows = match cutoff_id {
-        .Some(cutoff) => try {
-            db.query_params(
-                "SELECT receipt_id, received_ns, body, source, item_key FROM pending WHERE receipt_id <= ? ORDER BY receipt_id ASC",
-                [bsqlite.OwnedVal.Int(cutoff)],
-            )?
-        } catch { _ => fail .Storage },
-        .None => try {
-            db.query_params("SELECT receipt_id, received_ns, body, source, item_key FROM pending ORDER BY receipt_id ASC", [])?
-        } catch { _ => fail .Storage },
+    let bounded_cutoff: Option<i64> = if limit.is_some() {
+        match cutoff_id {
+            .Some(value) => .Some(value),
+            .None => {
+                let max_rows = try { db.query_params("SELECT COALESCE(MAX(receipt_id), 0) FROM pending", [])? } catch { _ => fail .Storage }
+                let max_id = row_integer(max_rows, 0, 0)?
+                if max_id > 0 { .Some(max_id) } else { .None }
+            },
+        }
+    } else { cutoff_id }
+    let where_clause = match bounded_cutoff {
+        .Some(_) => " WHERE receipt_id <= ?",
+        .None => "",
     }
+    let limit_clause = if limit.is_some() { " LIMIT ?" } else { "" }
+    let query = "SELECT receipt_id, received_ns, body, source, item_key FROM pending${where_clause} ORDER BY receipt_id ASC${limit_clause}"
+    let params: Vec<bsqlite.OwnedVal> = []
+    if bounded_cutoff is .Some(cutoff) { params.push(bsqlite.OwnedVal.Int(cutoff)) }
+    if limit is .Some(value) { params.push(bsqlite.OwnedVal.Int(value.to_i64())) }
+    let rows = try { db.query_params(query, params.view_of())? } catch { _ => fail .Storage }
     let receipts: Vec<QueueReceipt> = []
     for row in 0..rows.len() {
         receipts.push(QueueReceipt {
@@ -451,7 +698,9 @@ fn snapshot_sqlite(state_dir: str, cutoff_id: Option<i64>) -> QueueSnapshot need
     }
     let head_id: Option<i64> = if receipts.is_empty() { .None } else { .Some(receipts[0].receipt_id) }
     let head_received_ns: Option<i64> = if receipts.is_empty() { .None } else { .Some(receipts[0].received_ns) }
-    let effective_cutoff: Option<i64> = if receipts.is_empty() { cutoff_id } else { .Some(receipts[receipts.len() - 1].receipt_id) }
+    let effective_cutoff: Option<i64> = if limit.is_some() {
+        bounded_cutoff
+    } else if receipts.is_empty() { cutoff_id } else { .Some(receipts[receipts.len() - 1].receipt_id) }
     let total_bytes: i64 = 0
     for receipt in receipts.view_of() {
         total_bytes += (receipt.body.len() +
@@ -503,7 +752,73 @@ fn discard_sqlite(state_dir: str, ids: Vec<i64>) needs { std.sys.Fs, std.sys.Clo
     }
 }
 
-test "presence permits only a verified present result" {
+test "worker blockage persistence stores bounded content-free IDs and clears independently" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue } {
+        ensure_private_dir("/state/say_something")?
+        let first = enqueue_sqlite("/state/say_something", "synthetic private queue body", .Some("secret source"), .Some("secret key"), .Some(1))?
+        let second = enqueue_sqlite("/state/say_something", "another synthetic body", .None, .None, .Some(2))?
+        QueueStore.write_worker_blockage("/state/say_something", WorkerBlockReason.PresenceUnknown, [first, second].to_vec(), 123456789)?
+        let .Some(record) = QueueStore.read_worker_blockage("/state/say_something")? else { fail AppError.Storage }
+        assert record.reason is WorkerBlockReason.PresenceUnknown
+        assert record.updated_ns == 123456789
+        assert record.affected_ids == [first, second].to_vec()
+
+        let db = make_database("/state/say_something")?
+        defer bsqlite.Database.close(move db)
+        let columns = try { db.query_params("PRAGMA table_info(worker_blockage)", [])? } catch { _ => fail AppError.Storage }
+        assert columns.len() == 4u64
+        for row in 0..columns.len() {
+            let name = row_text(columns, row, 1)?
+            assert name != "body" && name != "source" && name != "item_key" && name != "final_text"
+        }
+        assert (try { worker_block_ids_text([first, first].to_vec())? }) is .Err(AppError.Storage)
+        assert (try { worker_block_ids_text([0i64].to_vec())? }) is .Err(AppError.Storage)
+        assert (try { worker_block_ids_from_text("1,1")? }) is .Err(AppError.Storage)
+        assert (try { worker_block_ids_from_text("not-an-id")? }) is .Err(AppError.Storage)
+        let too_many = Vec.filled<i64>(MAX_WORKER_SNAPSHOT_RECEIPTS + 1u64, 1i64)
+        assert (try { worker_block_ids_text(too_many)? }) is .Err(AppError.Storage)
+
+        QueueStore.clear_worker_blockage("/state/say_something")?
+        assert QueueStore.read_worker_blockage("/state/say_something")? is .None
+        let pending = snapshot_sqlite("/state/say_something", .None)?
+        assert pending.count == 2 && pending.receipts[0].receipt_id == first
+    }
+}
+
+test "older worker blockage constraints migrate before terminal reasons are stored" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock, SqliteQueue } {
+        ensure_private_dir("/state/say_something")?
+        let db = bsqlite.Database.open_writer("/state/say_something/queue.sqlite", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE pending (receipt_id INTEGER PRIMARY KEY AUTOINCREMENT, received_ns INTEGER NOT NULL, body TEXT NOT NULL, source TEXT, item_key TEXT)")?
+        let _ = db.exec("CREATE TABLE spoken_history (history_id INTEGER PRIMARY KEY AUTOINCREMENT, completed_ns INTEGER NOT NULL, final_text TEXT NOT NULL)")?
+        let _ = db.exec("CREATE TABLE worker_blockage (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), reason TEXT NOT NULL CHECK(reason IN ('collecting', 'presence_away', 'presence_unknown', 'playback_unavailable', 'retry_waiting', 'briefing_too_large', 'child_unreaped', 'cancel_cleanup_failed', 'retry_exhausted', 'provider_setup_invalid', 'provider_authentication_rejected', 'provider_model_rejected', 'provider_request_too_large', 'provider_output_invalid')), updated_ns INTEGER NOT NULL, affected_ids TEXT NOT NULL CHECK(length(affected_ids) <= 319))")?
+        let _ = db.exec("INSERT INTO worker_blockage(singleton, reason, updated_ns, affected_ids) VALUES(1, 'presence_unknown', 100, '41')")?
+        ensure_schema(mut db)?
+        let .Some(previous) = QueueStore.read_worker_blockage("/state/say_something")? else { fail AppError.Storage }
+        assert previous.reason is WorkerBlockReason.PresenceUnknown
+        assert previous.affected_ids == [41i64].to_vec()
+        QueueStore.write_worker_blockage("/state/say_something", WorkerBlockReason.BriefingTooLarge, [41i64].to_vec(), 200)?
+        let .Some(terminal) = QueueStore.read_worker_blockage("/state/say_something")? else { fail AppError.Storage }
+        assert terminal.reason is WorkerBlockReason.BriefingTooLarge
+        assert terminal.affected_ids == [41i64].to_vec()
+        for reason in [
+            WorkerBlockReason.ProviderSetupInvalid,
+            WorkerBlockReason.ProviderAuthenticationRejected,
+            WorkerBlockReason.ProviderModelRejected,
+            WorkerBlockReason.ProviderRequestTooLarge,
+            WorkerBlockReason.ProviderOutputInvalid,
+            WorkerBlockReason.FreshnessUnstable,
+        ] {
+            QueueStore.write_worker_blockage("/state/say_something", reason, [41i64].to_vec(), 300)?
+            let .Some(migrated_reason) = QueueStore.read_worker_blockage("/state/say_something")? else { fail AppError.Storage }
+            assert migrated_reason.reason == reason
+            assert migrated_reason.affected_ids == [41i64].to_vec()
+        }
+    }
+}
+
+test "fake presence permits only a present result" {
     provide { FakePresent } {
         let result = PresenceService.probe(DEFAULT_IDLE_THRESHOLD_SECONDS)
         assert result is PresenceResult.Present
@@ -514,11 +829,7 @@ test "presence permits only a verified present result" {
         assert result is PresenceResult.Away
         assert !presence_permits_delivery(result)
     }
-    provide { SystemPresence } {
-        let result = PresenceService.probe(DEFAULT_IDLE_THRESHOLD_SECONDS)
-        assert result is PresenceResult.Unknown
-        assert !presence_permits_delivery(result)
-    }
+    assert !presence_permits_delivery(presence_result_from_native(0u8))
     assert DEFAULT_IDLE_THRESHOLD_SECONDS == 120u64
 }
 
@@ -571,6 +882,26 @@ test "wall-age is clamped and an observed head keeps its monotonic deadline" {
     assert future.monotonic_due_ns == 300000000010u64
     assert remaining_window_ns(100000000000, 500000000000, window) == 0
     assert remaining_window_ns(100000000000, 100000000000, window) == window
+}
+
+test "rolled back and later queue writes cannot reset a committed head deadline" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TestClock } {
+        ensure_private_dir("/state/say_something")?
+        let first = enqueue_sqlite("/state/say_something", "synthetic oldest", .None, .None, .Some(100000000000))?
+        let window = 2000000000u64
+        let deadline = observe_head_deadline(.None, first, 100000000000, 100000000000, 0u64, window)
+        let db = make_database("/state/say_something")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TRIGGER reject_synthetic_rollback BEFORE INSERT ON pending WHEN NEW.body = 'rolled back synthetic push' BEGIN SELECT RAISE(ABORT, 'synthetic rollback'); END")?
+        assert (try { enqueue_sqlite("/state/say_something", "rolled back synthetic push", .None, .None, .Some(100000000001))? }) is .Err(AppError.Storage)
+        let _ = enqueue_sqlite("/state/say_something", "synthetic later push", .None, .None, .Some(100000000002))?
+        let snapshot = snapshot_sqlite("/state/say_something", .None)?
+        assert snapshot.head_id == .Some(first)
+        let .Some(received) = snapshot.head_received_ns else { fail AppError.Storage }
+        let after_rollback = observe_head_deadline(.Some(deadline), first, received, 900000000000, 9000000000u64, window)
+        assert after_rollback.monotonic_due_ns == deadline.monotonic_due_ns
+        assert snapshot.count == 2
+    }
 }
 
 test "clock provider can be replaced for deterministic wall and monotonic readings" {

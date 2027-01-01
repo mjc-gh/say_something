@@ -1,0 +1,37 @@
+namespace say_something
+
+extern service MacPresenceSys {
+    fn probe(idle_threshold_seconds: u64) -> u8 = "say_something_macos_presence_probe"
+}
+
+fn presence_result_from_native(code: u8) -> PresenceResult {
+    if code == 1u8 { PresenceResult.Away } else { PresenceResult.Unknown }
+}
+
+fn system_presence_probe(idle_threshold_seconds: u64) -> PresenceResult needs { MacPresenceSys } {
+    if idle_threshold_seconds < 60u64 || idle_threshold_seconds > 900u64 ||
+        idle_threshold_seconds % 60u64 != 0u64 {
+        return PresenceResult.Unknown
+    }
+    if !std.os.macos() { return PresenceResult.Unknown }
+    presence_result_from_native(MacPresenceSys.probe(idle_threshold_seconds))
+}
+
+test "native presence decoding cannot turn an unknown or present code into present" {
+    assert presence_result_from_native(0u8) is PresenceResult.Unknown
+    assert presence_result_from_native(1u8) is PresenceResult.Away
+    assert presence_result_from_native(2u8) is PresenceResult.Unknown
+    assert presence_result_from_native(255u8) is PresenceResult.Unknown
+}
+
+test "system presence rejects invalid thresholds and non-macOS hosts fail closed" {
+    provide { MacPresenceSys } {
+        assert system_presence_probe(0u64) is PresenceResult.Unknown
+        assert system_presence_probe(59u64) is PresenceResult.Unknown
+        assert system_presence_probe(61u64) is PresenceResult.Unknown
+        assert system_presence_probe(901u64) is PresenceResult.Unknown
+        if !std.os.macos() {
+            assert system_presence_probe(120u64) is PresenceResult.Unknown
+        }
+    }
+}

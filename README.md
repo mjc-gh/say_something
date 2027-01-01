@@ -1,6 +1,6 @@
 # say_something
 
-A Blood CLI for durable batching of context updates. It accepts updates into a private local queue and provides a manually invoked, fail-closed worker. Automatic delivery remains blocked until exact desktop presence transitions and cancellable local playback are live-verified. The OpenRouter provider component is implemented and tested behind replaceable transport, but is not wired to the worker; this build does not contact a model provider. Start with the [tracer-bullet roadmap](plans/README.md).
+A Blood CLI for durable batching of context updates. It accepts updates into a private local queue and provides a manually invoked, fail-closed worker. OpenRouter and direct Anthropic request paths are integrated into the same worker lifecycle behind presence and speaker-availability gates, but the current system presence and delivery bindings fail closed, so this build does not contact a model provider or play audio. Automatic delivery remains blocked until exact desktop presence transitions and cancellable local playback are live-verified. Start with the [tracer-bullet roadmap](plans/README.md).
 
 ## Blood development
 
@@ -81,6 +81,28 @@ It defaults to 5 minutes and accepts only integers from 1 through 15. The config
 starts with the oldest pending receipt and later pushes do not reset it. `status` reports the pending
 count, a wall-clock estimate, a content-free block reason and affected receipt IDs; it never prints
 message bodies. `status --ids` lists pending IDs in receipt order without bodies or caller metadata.
+The same config may set `idle_threshold_minutes = 2` (default 2; valid range 1–15). The manually
+invoked `worker` stays running and polls once per second. Its macOS session, console-user, login, and
+input-idle signals can report only definite negative evidence; missing or contradictory signals
+remain unknown. An absent undocumented lock key never proves the screen unlocked; an explicitly
+boolean `true` from that field is used only as negative locked evidence. The system presence provider
+never reports `Present`, and `SystemDeliveryUnavailable` is the only delivery provider bound by the
+CLI. Either gate prevents the production worker from reaching OpenRouter; no production path reaches
+`MacSaySpeaker`, acknowledges work, or contacts a cloud provider with these bindings.
+The oldest receipt keeps its in-memory monotonic deadline across polling ticks; restart recomputes
+eligibility from the stored receipt time. When empty, the worker clears its blockage record and sleeps.
+Unresolved cleanup-terminal records are the exception: they remain latched and monitored even if the
+queue is empty. History upkeep expires at most 256 rows per transaction, even when history recording
+is disabled. After a full batch, the worker schedules another bounded pass one second later and keeps
+doing so until caught up; once caught up, routine upkeep returns to an hourly cadence. A manual history
+read expires all applicable rows in its transaction. Stop
+the manually invoked worker with Ctrl-C; the OS releases its singleton lock when the process exits.
+`status` reads the private SQLite blockage record, which contains only a bounded reason, heartbeat
+timestamp, and up to 16 pending IDs—never bodies or caller metadata. It intersects those IDs with the
+current queue. It writes immediately when the reason or affected IDs change, and otherwise refreshes
+every two seconds using the monotonic clock. A heartbeat newer than five seconds is reported as
+“recent (running not proven)”; an older or future-dated record is explicitly stale, not permission to
+deliver. No record means no worker blockage has been published.
 `discard ID...` transactionally removes only selected pending receipts; if any ID is missing or
 duplicated, it removes none. It takes the same per-effective-UID singleton lock as `worker`; if that
 lock is held, discard reports that the worker must be stopped and changes nothing. The worker lock is
@@ -91,12 +113,60 @@ exactly mode `0700`; the only file in it is the persistent OS lock sentinel
 `/tmp/say_something-worker-UID/.worker.lock.lock`, a regular `0600` file verified for the same owner
 before locking. A stale or pre-created path with another owner, unsafe
 mode, or symlink fails closed; the app never removes the persistent lock sentinel. No queue or other
-product state is stored there. The manually invoked `worker` uses the fail-closed presence provider,
-reports `presence_unsupported,playback_unverified`, and exits without speech. This safe blocked mode
-is intentional: no native presence or playback backend has been live-verified. The production command
+product state is stored there. The manually invoked worker holds the per-UID lock until stopped,
+retries status polling without speaking, and never removes pending work in this build. Presence is
+only diagnostic: the undocumented lock field is not enough to prove unlock, and no supported
+combination has live-verified presence transitions or audio cancellation. The production command
 does not run the deterministic test driver or attempt playback. A
 future-dated receipt's standalone estimate is no more than one full configured window away; a future
 worker can recompute that wait after restart.
+
+`briefing_too_large` is terminal for the affected head: stop the worker, use `discard ID...` on that
+receipt, then restart. `retry_exhausted` stops attempts for the current worker process; fix the
+underlying setup and restart to retry. `provider_setup_invalid`, `provider_authentication_rejected`,
+and `provider_model_rejected` stop provider attempts for the current worker; fix the selected model or
+worker credential and restart. `provider_request_too_large` means a bounded chunk or global
+reconciliation request could not fit; the affected cutoff remains pending. Explicitly discard only
+unhandleable IDs (or reduce the pending set), then restart to recompute. `provider_output_invalid` is published only after bounded
+invalid/incomplete-output attempts; restart to retry. `freshness_unstable` means matching updates kept
+changing while every remaining candidate page was stale; it lists IDs in stale complete-pair groups
+and matching arrivals (up to the existing 16-ID diagnostic cap). Those groups remain pending;
+independently validated groups may already have progressed. Stop and restart to recompute from pending
+entries. These reasons never print configuration values, credentials,
+request text, response text, or provider errors.
+`child_unreaped` and `cancel_cleanup_failed` remain latched across worker restarts; verify no child is
+left running before `worker --reset-terminal`. That command only clears a terminal diagnostic—it does
+not establish presence or enable playback. These terminal paths retain pending IDs and never
+acknowledge or discard them automatically.
+
+For a manual macOS investigation, the observation-only probe can be built and run in the
+graphical session:
+
+```sh
+mkdir -p build
+clang -std=c11 -Wall -Wextra -Werror tools/macos-presence-probe.c \
+  -framework CoreGraphics -framework SystemConfiguration -framework CoreFoundation \
+  -o build/macos-presence-probe
+./build/macos-presence-probe
+```
+
+It prints only coarse session-user/console-user matches, session flags, an undocumented lock-key
+observation, and an input-idle bucket. It does not record keystrokes or enable speech. Lock the
+screen, wait several seconds, unlock, and stop the probe with Ctrl-C to compare observations. An
+absent lock key does **not** establish that the session is unlocked; these observations alone do
+not authorize automatic delivery. The probe stops after two minutes.
+
+To observe lock/unlock and session notifications separately:
+
+```sh
+clang -fobjc-arc -Wall -Wextra -Werror tools/macos-presence-events.m \
+  -framework Foundation -framework AppKit -o build/macos-presence-events
+./build/macos-presence-events
+```
+
+It prints fixed event labels and elapsed time, not event contents. The lock/unlock notification
+names are undocumented and events may be delayed or missing; neither receiving an unlock event nor
+the absence of a lock event by itself proves the user is present. It also stops after two minutes.
 
 State lives in `$XDG_STATE_HOME/say_something/queue.sqlite` (default
 `~/.local/state/say_something/queue.sqlite`); configuration lives in
@@ -113,7 +183,7 @@ and `fullfsync=ON`. Its writer commit flushes the journal/database and parent di
 additional per-queue lock serializes producers and snapshots, waiting at most three seconds before
 reporting a content-free failure. Receipt content is bound as SQL parameters.
 
-## Spoken history (opt-in, not connected to delivery)
+## Spoken history (opt-in, worker-integrated but production fail-closed)
 
 The local config may contain:
 
@@ -133,16 +203,17 @@ is a logical deletion, not secure erasure from backups, filesystem snapshots, fl
 disk remnants.
 
 The private `spoken_history` SQLite table is separate from `pending` in `queue.sqlite`, under the same
-0600 database/sidecar protections. The queue adapter exposes one transaction API that, when called
-after playback success, stores the exact final TTS text and UTC nanosecond completion time together
-with acknowledgement of the exact pending IDs. Automated tests exercise that boundary with a fake
-speaker, including failures and rollback. **No production worker calls this API yet:** presence,
-playback completion, and cancellation are still unverified, and `worker` remains blocked without
-speaking, acknowledging, requesting a provider, or generating history. As a result the current CLI can
-inspect and clear history, but this build does not claim actual delivered history. Even after future
-integration, it will represent confirmed backend completions: partial speech followed by failure, or a
-crash after playback before the atomic commit, may mean the user heard a recap that history misses and
-the pending batch can replay.
+0600 database/sidecar protections. The worker calls one queue-adapter transaction only after playback
+has completed and the child has been reaped successfully. It stores the exact final TTS input and UTC
+nanosecond completion time together with acknowledgement of exactly the represented pending IDs. A
+later-arriving ID is not part of that acknowledgement. Deterministic tests exercise the selected
+provider/presentation and fake speaker through this same worker lifecycle, including disabled history,
+playback/cancellation failures, and transaction rollback. **The production worker remains fail-closed**:
+its presence and delivery bindings do not permit provider requests, speech, acknowledgement, or
+history, so the CLI can inspect and clear history but no live delivered-history claim is made. Even
+with a live-validated backend, this records confirmed backend completions rather than proving what the
+user heard: partial speech followed by failure, or a crash after playback before the atomic commit,
+may mean the user heard a recap that history misses and the pending batch can replay.
 
 Run deterministic native CLI contention/reopen smoke checks with `tests/smoke.sh build/say_something`
 (the smoke script uses the host `sqlite3` CLI for independent file inspection). It deliberately avoids
@@ -152,23 +223,46 @@ checks and lock contention, and remove the entire temp tree.
 Automated lifecycle tests use synthetic SQLite records, fake clocks, presence probes and an explicit
 speaker start/poll/cancel/reap provider; they do not play audio or access the network. The bounded
 policy driver snapshots the queue, preserves the oldest-head monotonic deadline, renders deterministic
-plaintext up to 1,200 bytes, polls presence during playback, cancels and reaps on away/unknown, then
+plaintext up to 16,710 bytes, polls presence during playback, cancels and reaps on away/unknown, then
 acknowledges only represented IDs after a completed-and-reaped result. Its test policy uses a 1-second
-poll, at most 8 playback polls / 10 seconds, and at most 3 retries with 1/2/4 second backoff. It is
-**not wired into production**. A macOS-only `MacSaySpeaker` adapter starts
-`/usr/bin/say` directly (no shell, speech text on stdin rather than argv, stdout/stderr suppressed),
-polls its `IoChild`, consumes normal exits, and uses Blood's kill-and-reap abort on cancellation.
-Native tests exercise the process lifecycle with `/bin/cat`, `/usr/bin/grep`, `/bin/sleep`, and a
-missing path; they never invoke `/usr/bin/say`. The fake driver passes a 2-second reap budget, but
-Blood's `IoChild.abort` has no caller-settable timeout. Neither abort completion nor process exit
-proves that audio already buffered by system services becomes silent.
-The package grants `.Process` for this adapter, but the CLI does not provide `MacSaySpeaker`. The
-delivery services default to `SystemWorkerPresence.Unknown` and `SystemDeliveryUnavailable`. The
-production worker remains one-shot blocked; there is no verified presence adapter, live-tested
-audio stop, persisted retry state, or live-supported delivery. None of the fake results establish
-those claims or a cancellation-latency guarantee.
+poll, at most 1,800 playback polls / 30 minutes, and at most 3 retries with 1/2/4 second backoff. A
+finite playback timeout can still be too short for some inputs; those updates remain pending. It is
+**not wired into production**. The macOS-only `MacSaySpeaker` process boundary uses `posix_spawn`
+directly (no shell; argv is only `say -f -`, with no rate override or utterance; stdin is a
+nonblocking socketpair; stdout/stderr are suppressed). The child inherits the ordinary system
+environment except `OPENROUTER_API_KEY` and `ANTHROPIC_API_KEY`; the parent environment is untouched.
+It feeds bounded chunks between worker polls, gives the child a fresh process group, and
+terminates/reaps by exact PID with bounded `WNOHANG` polling; it never changes the parent's signal
+dispositions. Deterministic native tests cover full-channel backpressure, broken stdin, partial and
+early exits, nonzero status, normal completion, cancellation while feeding, exact reaping, credential
+filtering with benign environment pass-through, external reaping, injected wait/signal errors,
+timeout, stale-token rejection, assertion cleanup, and a 45-second outer watchdog with orderly
+cleanup plus a 5-second hard-kill fallback. They use the fixed production argv builder through a
+test-only executable constructor and never invoke `/usr/bin/say`. A native Blood test calls the
+production FFI with empty and over-budget slices and verifies rejection without writing its output
+token.
+`posix_spawn` itself is synchronous and is not
+claimed to have a strict latency bound. These tests do not establish `/usr/bin/say` playback
+completion or prove buffered audio becomes silent. An opt-in manual probe can exercise the native
+adapter with synthetic text:
 
-## 05c personas without changing facts (not connected to delivery)
+```sh
+clang -std=c11 -Wall -Wextra -Werror native/macos_speech.c tools/macos-speech-probe.c \
+  -o build/macos-speech-probe
+./build/macos-speech-probe complete
+./build/macos-speech-probe cancel
+```
+
+Both commands speak; the second requests cancellation after four seconds. They do not use the worker
+or queue, and the printed process timings do not establish when audible output actually stopped. The
+package already grants `.Process` for this adapter, but the CLI still does not provide `MacSaySpeaker`. The
+production worker binds `SystemDeliveryUnavailable`; it has no verified unlock signal, live-tested
+audio stop, or live-supported delivery. The queue contains only the worker's content-free blockage
+heartbeat, not retry state or playback history. Terminal failures retain diagnostic reasons and IDs;
+they do not authorize replay. None of the fake results establish those claims or a cancellation-
+latency guarantee.
+
+## 05c personas without changing facts (worker-integrated, production fail-closed)
 
 Tracer bullet 05c adds the three built-in personas and named custom local prompts. Consolidation and
 presentation system-message builders place the selected persona instruction before fixed, higher-
@@ -179,15 +273,19 @@ budget; unsupported, duplicate, omitted, or unknown group IDs fail closed. The p
 cannot rewrite claims or IDs. Existing 05a reconciliation IDs, coverage, and 05b page boundaries and
 freshness logic remain in force.
 
-This remains a library-level, deterministic implementation only. Neither the presence-gated worker nor
-either provider is connected to persona requests; no network, audio, acknowledgements, or service were
-enabled. See [tests/fixtures/05c-evaluation.md](tests/fixtures/05c-evaluation.md) for synthetic
-required/forbidden facts and the separate credentialed manual procedure. No live provider/model/persona
-evaluation or playback acceptance has been performed.
+The selected persona is snapshotted with the selected provider/model when the worker starts and is used
+for chunk consolidation, global reconciliation, and presentation requests through both provider paths.
+Synthetic tests drive this same worker lifecycle with fake transports, credentials, presence, clock, and
+speaker. They verify system/data separation and that presentation can reorder/style existing groups
+without rewriting claims or coverage. Production remains fail-closed: these requests are not sent and
+pages are not spoken. See [tests/fixtures/05c-evaluation.md](tests/fixtures/05c-evaluation.md) for
+synthetic required/forbidden facts and the separate manual evaluation procedure. No live
+provider/model/persona evaluation or playback acceptance has been performed.
 
-## OpenRouter component (not connected to delivery)
+## Cloud providers (integrated, production-fail-closed)
 
-Tracer bullet 04a adds OpenRouter request/response DTOs and a blocking system-libcurl adapter. It uses
+Tracer bullets 04a and 04b add provider-specific request/response DTOs and blocking system-libcurl
+adapters within one worker lifecycle. OpenRouter uses
 the fixed HTTPS chat-completions endpoint, requires TLS peer and host verification, disables redirects,
 sets 10-second connect / 30-second total timeouts, caps encoded request bodies at 256 KiB, provider
 responses at 64 KiB and accepted speech at 4 KiB, and never enables raw curl traces. Request and
@@ -204,13 +302,18 @@ provider = "openrouter"
 id = "openai/your-chosen-model"
 ```
 
-When a future worker integration is enabled, its credential source is only the worker environment
-variable `OPENROUTER_API_KEY`; credentials are not accepted in config or CLI arguments. **Today, this
-component is not called by `worker`, and the config block does not enable requests.** The worker
-continues to fail closed with `presence_unsupported,playback_unverified`; it has no real delivery or
-acknowledgement path. `push` and `status` remain network-independent.
+The local config must explicitly choose `[model] provider = "openrouter"` or `"anthropic"` and a
+nonempty `id`. The worker selects and caches that provider/model when it starts; a config edit is
+observed only by a restarted worker. The selected worker environment variable is the only key read
+(`OPENROUTER_API_KEY` or `ANTHROPIC_API_KEY`), and only after both verified presence and speaker
+availability. No credential is accepted in config or CLI arguments. The current production presence
+provider downgrades every `Present` result to `Unknown`, and `SystemDeliveryUnavailable` remains bound;
+so neither gate passes and the production worker cannot contact either provider or speak. Setup,
+authentication, model, request-size, and output failures keep work pending and publish content-free
+reasons; transient network/rate failures use bounded retries. `push`, `status`, history, and local
+speech remain network-independent. There is no provider/model fallback.
 
-## Direct Anthropic component (not connected to delivery)
+## Direct Anthropic Messages API
 
 Tracer bullet 04b adds a separate Messages API DTO and provider adapter; it does not reuse the
 OpenRouter wire schema. Its explicit config is `[model]` with `provider = "anthropic"` and a
@@ -222,37 +325,93 @@ redirects and raw traces, uses 10-second connect / 30-second total timeouts, and
 with `stop_reason = "end_turn"`; max-token completion is rejected. The only credential source is
 the worker environment variable `ANTHROPIC_API_KEY`.
 
-The Anthropic provider remains a disabled component: `worker` is intentionally still blocked by
-`presence_unsupported,playback_unverified` and does not call either provider. There is no fallback
-between providers. Provider tests use a fake transport with synthetic fixtures; they open no
-sockets. `push` and `status` do not consult model setup or access the network. Direct Anthropic live
-acceptance, audio delivery, presence-gated worker integration, and credential-backed requests have
-not been performed.
+Anthropic is dispatched only for an explicitly selected Anthropic model and uses its own Messages
+request and response schema. The provider shares OpenRouter's frozen queue snapshot, pre-playback
+presence and pending-ID rechecks, exact post-completion acknowledgement, retry bounds, and terminal
+status policy; it does not reuse the OpenRouter wire DTOs. Provider tests use fake transports and
+synthetic fixtures and open no sockets. `push`, `status`, and history do not consult model setup or
+access the network. Direct Anthropic live acceptance, audio delivery, live presence-gated delivery,
+and credential-backed requests have not been performed.
 
-## 05a structured consolidation core (not connected to delivery)
+## 05a structured consolidation in the worker (production fail-closed)
 
-Tracer bullet 05a adds reusable typed batch, group, status, timeline and receipt-link DTOs in
-`briefing.blood`. The request builder serializes a supplied whole backlog with its committed
-receipt-ID cutoff, receipt-ordered IDs, UTC Unix-nanosecond timestamps, bodies, and complete optional
-source/key pairs. It rejects a batch rather than partially encoding it when the 256 KiB request,
-64 KiB response, or 4 KiB utterance budget is exceeded. Output validation requires every input ID
-exactly once, rejects unknown, duplicate or conflicting assignments, and permits cross-receipt
-grouping and superseded/redundant links only for the same complete source/key pair. A resolved status
-also requires an explicit `Ordered` model timeline assessment; ambiguous/delayed/conflicting status
-cannot be rendered as resolved. Speech is assembled in code with neutral status labels, with no
-free-text tone/persona layer.
+Tracer bullet 05a connects the typed batch, group, status, timeline, receipt-link and freshness DTOs
+in `briefing.blood` to the same worker path used by production. A cloud worker takes one complete
+receipt-ordered pending snapshot and cutoff (not the legacy 16-row worker window), sends all of it or
+blocks the whole snapshot if the request cannot fit. Both provider-specific request schemas ask for
+structured JSON; each boundary decodes and validates exact IDs before code renders neutral speech.
+Requests carry the cutoff, receipt IDs, UTC Unix-nanosecond timestamps, bodies, and complete optional
+source/key pairs in the data message, separate from fixed neutral system rules. The 256 KiB request,
+64 KiB response, and 4 KiB speech budgets are enforced without truncation. Validation rejects unknown,
+missing, duplicate or conflicting ID assignments and cross-pair grouping; a resolved status requires
+an explicit `Ordered` model timeline. These checks do not prove that a model interpreted the reports
+truthfully.
 
-The same module offers per-group freshness cursors over post-cutoff arrivals, comparing only complete
-source/key pairs, and a two-recomputation bound. These are deterministic policy primitives, not a
-worker integration. The module neither calls the disconnected OpenRouter/Anthropic components nor
-reads the queue, checks presence, plays audio, or acknowledges receipts. An arrival after the final
-freshness check remains pending for the next delivery. Automated tests use synthetic fixtures only.
-Required/forbidden evaluation facts, reproducible credentialed evaluation steps, and known limits
-are in [tests/fixtures/05a-evaluation.md](tests/fixtures/05a-evaluation.md). No live provider/model
-evaluation or audio acceptance has been performed.
+The 05a version made one complete request. 05b supersedes that request shape for larger backlogs:
+chunk-level outputs are intermediate, multi-chunk results get a second global reconciliation pass,
+and only globally validated groups can become pages. Current per-request/per-page gates, group
+freshness behavior, page budgets, and exact acknowledgement rules are documented in the 05b section
+below. The 05a fixtures remain useful for its factual, timeline, injection, and exact-coverage cases,
+but are not a description of the current chunk/page policy. Production still binds
+`SystemWorkerPresence` (which downgrades `Present` to `Unknown`) and `SystemDeliveryUnavailable`, so
+no model request, playback or acknowledgement can occur through the CLI. Synthetic tests inject fake
+transport/speaker/clock/presence services into the same worker path; they are not live acceptance.
+Fixture requirements and the reproducible offline procedure are in
+[tests/fixtures/05a-evaluation.md](tests/fixtures/05a-evaluation.md). No live provider/model evaluation
+or audio acceptance has been performed.
 
-Enabling cloud summarization in a future integrated build opts eligible queued updates into transfer:
-selected update text, source/key metadata when present, and neutral system instructions leave the
-machine. OpenRouter may route requests to upstream providers; this app does not constrain upstream
-routing or guarantee provider-side retention. Use `status --ids` followed by `discard ID...` to remove
-specific updates before any future integrated cloud submission.
+If a future live-validated worker can pass the production gates, enabling cloud summarization will opt
+eligible queued updates into transfer: selected update text, source/key metadata when present, and
+neutral system instructions leave the machine. OpenRouter may route requests to upstream providers;
+this app does not constrain upstream routing or guarantee provider-side retention. Use `status --ids`
+followed by `discard ID...` to remove specific updates before an eligible submission. The current
+production bindings remain fail-closed and do not send queued data.
+
+## 05b bounded reconciliation and short pages (production fail-closed)
+
+Tracer bullet 05b extends the worker's frozen-cutoff path for larger backlogs. A cutoff is limited to
+1,000 pending receipts; requests carry at most eight receipts and 262,144 encoded bytes, with at most
+128 chunk requests plus one bounded global reconciliation request. Chunk results preserve exact IDs
+and complete `(source, key)` pairs, but are never page candidates on their own. When a cutoff spans
+multiple chunks, the worker sends a second-pass envelope containing every cutoff receipt ID, UTC
+timestamp, complete optional source/key pair, and all validated chunk facts and exact links. The final
+typed result is validated for exact whole-cutoff coverage before any speech page is planned. If the
+global request or result exceeds its bound, the affected cutoff remains pending; no early chunk is
+spoken or acknowledged. Chunk sizing uses both actual provider request builders at the maximum
+accepted model-ID length, including provider schema/system framing and nested JSON escaping. The
+previously accepted 16,384-byte worst-escaped body with both maximum metadata fields fits either
+provider's 256 KiB cap; corrupted over-limit records are separately rejected before credential access.
+
+The global result is code-rendered into pages of at most six intact fact groups and 1,200 UTF-8 speech
+bytes. A group that cannot fit alone is held pending rather than truncated. Each candidate page gets
+fresh presence and speaker-availability checks plus a fresh full pending-queue read. After freshness
+processing, presence and backend availability are checked once more immediately before starting the
+page; either failed check leaves every page ID pending. The freshness
+check sees complete-pair arrivals anywhere after the fixed cutoff, including IDs not included in that
+page's provider prompt. Stale groups are withheld while independently validated groups can progress.
+Only that page's represented IDs and IDs explicitly linked as superseded or redundant can be
+acknowledged, and only after playback is reported completed and reaped and the atomic history/ACK
+transaction commits. A later push, including one during speech, is outside the cutoff and remains
+pending. The worker pauses 1.5 seconds between successful pages without starting a new collection
+window; after restart it reconstructs from remaining pending receipts and has no persisted page plan.
+
+All of this is exercised in synthetic Blood tests through the same worker attempt code for the two
+provider selections. Fake transports, credentials, clock, presence, and speaker use no network or
+audio and do not use the production per-user singleton. The new fixtures and reproducible checks are
+in [tests/fixtures/05b-evaluation.md](tests/fixtures/05b-evaluation.md). Schema/coverage validation
+checks structure and ID accounting, not whether a model interpreted reports correctly. Production
+still binds `SystemWorkerPresence` (forcing `Unknown`) and `SystemDeliveryUnavailable`; real provider
+requests, speech, page timing, model semantics, and platform delivery are not enabled or verified.
+
+## Daily-use release readiness (open)
+
+The pinned-toolchain native executable builds and the smoke test now exercises push/status with a
+restricted `PATH` that contains no Blood compiler. This verifies only that the built CLI runs without
+the development toolchain; it is not a packaged release, login-session test, or startup acceptance.
+There is no LaunchAgent or desktop-autostart template yet. Do not register an unattended worker from
+this checkout: its production presence binding is hard-Unknown and its delivery binding is
+unavailable, so it cannot deliver. The recorded macOS lock/unlock notifications and standalone speech
+cancellation check are observations, not sufficient presence or playback acceptance. Linux desktop
+delivery is also unverified. Startup templates and live release acceptance remain blocked on verified
+presence transitions, playback completion/cancellation, and the appropriate platform checks in
+[plan 07](plans/07-daily-use-release.md).

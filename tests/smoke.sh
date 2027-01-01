@@ -210,10 +210,11 @@ grep -qx 'pending: 0' "$tmp/stdout"
 assert_mode "$tmp/fallback-home/.local/state/say_something" 700
 assert_mode "$tmp/fallback-home/.local/state/say_something/.queue.writer.lock.lock" 600
 
-# Status remains content-free and reports the production worker's fail-closed gates. Do not invoke
-# the real worker here: it uses the OS-user singleton lock outside this isolated XDG tree.
+# Status remains content-free when no worker has published a blockage. Do not invoke the real worker:
+# it uses the OS-user singleton lock outside this isolated XDG tree.
 "$binary" status >"$tmp/stdout" 2>"$tmp/stderr"
-grep -qx 'blocked_reason: presence_unsupported,playback_unverified' "$tmp/stdout"
+grep -qx 'worker_heartbeat: none' "$tmp/stdout"
+grep -qx 'blocked_reason: none' "$tmp/stdout"
 ! grep -q 'private synthetic\|caller' "$tmp/stdout" "$tmp/stderr"
 [ ! -e "$NEVER_SPEAK" ] || { echo "smoke: inspection launched speech" >&2; exit 1; }
 
@@ -225,9 +226,27 @@ grep -qx "pending_ids: $ids" "$tmp/stdout"
 ! grep -q 'private synthetic\|caller' "$tmp/stdout" "$tmp/stderr"
 [ "$(sqlite3 "$db" 'SELECT count(*) FROM pending')" -eq 17 ]
 "$binary" status >"$tmp/stdout" 2>"$tmp/stderr"
-grep -qx 'blocked_reason: presence_unsupported,playback_unverified' "$tmp/stdout"
+grep -qx 'blocked_reason: none' "$tmp/stdout"
 ! grep -q 'private synthetic\|caller' "$tmp/stdout" "$tmp/stderr"
 [ ! -e "$NEVER_SPEAK" ] || { echo "smoke: status launched speech" >&2; exit 1; }
+
+# A separate status process sees only a bounded synthetic blockage record and intersects its IDs
+# with current pending receipts; stale records remain explicitly stale and never become permission.
+recent_ns=$(( $(date +%s) * 1000000000 ))
+sqlite3 "$db" "INSERT INTO worker_blockage(singleton, reason, updated_ns, affected_ids) VALUES(1, 'presence_unknown', $recent_ns, '1,2')"
+"$binary" status >"$tmp/stdout" 2>"$tmp/stderr"
+grep -qx 'worker_heartbeat: recent (running not proven)' "$tmp/stdout"
+grep -qx 'last_worker_blocked_reason: presence_unknown,playback_unverified' "$tmp/stdout"
+grep -qx 'blocked_reason: presence_unknown,playback_unverified' "$tmp/stdout"
+grep -qx 'affected_pending_ids: 1,2' "$tmp/stdout"
+! grep -q 'synthetic\|caller' "$tmp/stdout" "$tmp/stderr"
+sqlite3 "$db" 'UPDATE worker_blockage SET updated_ns = 0 WHERE singleton = 1'
+"$binary" status >"$tmp/stdout" 2>"$tmp/stderr"
+grep -qx 'worker_heartbeat: stale_or_stopped' "$tmp/stdout"
+grep -qx 'last_worker_blocked_reason: presence_unknown,playback_unverified' "$tmp/stdout"
+grep -qx 'blocked_reason: stale_record' "$tmp/stdout"
+grep -qx 'affected_pending_ids: 1,2' "$tmp/stdout"
+! grep -q 'synthetic\|caller' "$tmp/stdout" "$tmp/stderr"
 
 # Cloud config is not consulted by local producer or inspection paths in this disabled slice.
 mkdir -p "$tmp/invalid-model-config" "$tmp/invalid-model-state"
@@ -275,4 +294,28 @@ grep -qx 'history cleared' "$tmp/stdout"
 XDG_STATE_HOME="$legacy_history_state" "$binary" status --ids >"$tmp/stdout" 2>"$tmp/stderr"
 grep -qx 'pending_ids: 41,77' "$tmp/stdout"
 
+# A built executable must work without Blood or a package-cache PATH. This is a
+# native CLI packaging check only; it does not register a login agent or start
+# the fail-closed worker.
+release_home="$tmp/release-home"
+release_config="$tmp/release-config"
+release_state="$tmp/release-state"
+mkdir -m 700 -p "$release_home" "$release_config" "$release_state"
+release_path="$tmp/fake-bin:/usr/bin:/bin"
+if PATH="$release_path" command -v blood >/dev/null 2>&1; then
+    echo "smoke: Blood unexpectedly visible on release PATH" >&2
+    exit 1
+fi
+PATH="$release_path" HOME="$release_home" XDG_CONFIG_HOME="$release_config" XDG_STATE_HOME="$release_state" \
+    "$binary" push 'synthetic no-toolchain package check' >"$tmp/stdout" 2>"$tmp/stderr"
+[ ! -s "$tmp/stdout" ] && [ ! -s "$tmp/stderr" ]
+PATH="$release_path" HOME="$release_home" XDG_CONFIG_HOME="$release_config" XDG_STATE_HOME="$release_state" \
+    "$binary" status >"$tmp/stdout" 2>"$tmp/stderr"
+grep -qx 'pending: 1' "$tmp/stdout"
+! grep -q 'synthetic no-toolchain package check' "$tmp/stdout" "$tmp/stderr"
+
 echo "history and fail-closed status smoke: passed (no audio, network, or global worker lock)"
+if [ "$(uname -s)" = Darwin ]; then
+    tests/native_presence.sh
+    tests/native_speech.sh
+fi
