@@ -4,6 +4,7 @@ enum Command {
     Push { stdin: bool, body: Option<str>, source: Option<str>, key: Option<str> },
     Status { ids: bool },
     Worker { reset_terminal: bool },
+    Deliver,
     Discard { ids: Vec<i64> },
     History { limit: u64, clear: bool },
 }
@@ -38,6 +39,7 @@ fn parse_command(args: Vec<str>) -> Command fails { AppError } {
     if args.len() == 2 && args[0] == "worker" && args[1] == "--reset-terminal" {
         return Command.Worker { reset_terminal: true }
     }
+    if args.len() == 1 && args[0] == "deliver" { return Command.Deliver }
     if args.len() >= 2 && args[0] == "discard" {
         let ids: Vec<i64> = []
         for i in 1..args.len() {
@@ -152,7 +154,22 @@ fn write_worker_status(snapshot: QueueSnapshot, blockage: Option<WorkerBlockage>
     } catch { _ => fail .Storage }
 }
 
-fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, ClockSource, QueueStore, WorkerClock, WorkerPresence, DeliverySpeaker, WorkerQueueHook, OpenRouterCredential, OpenRouterTransport, AnthropicCredential, AnthropicTransport }
+fn write_manual_delivery_outcome(outcome: ManualDeliveryOutcome) needs { std.sys.Stdio } fails { AppError } {
+    let message = match outcome {
+        ManualDeliveryOutcome.UnsupportedPlatform => "manual delivery is unavailable on this platform or the local speech backend is unavailable",
+        ManualDeliveryOutcome.NoPending => "manual delivery: no pending receipts",
+        ManualDeliveryOutcome.SessionAway => "manual delivery: session is locked or idle; nothing was sent or spoken",
+        ManualDeliveryOutcome.InvalidConfiguration => "manual delivery: configure a valid explicit provider and model first",
+        ManualDeliveryOutcome.NotConfirmed => "manual delivery: not confirmed; nothing was sent or spoken",
+        ManualDeliveryOutcome.Attempt(report) => {
+            let pending = report.pending_ids.len()
+            "manual delivery: ${std.text.show(report.status)}; pending receipts: ${pending}"
+        },
+    }
+    let _ = try { std.sys.Stdio.write_out("${message}\n")? } catch { _ => fail .Storage }
+}
+
+fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, ClockSource, QueueStore, WorkerClock, PresenceService, WorkerPresence, DeliverySpeaker, WorkerQueueHook, ManualDeliveryApproval, OpenRouterCredential, OpenRouterTransport, AnthropicCredential, AnthropicTransport }
     fails { AppError } {
     let args = decode_args(std.os.args_bytes())?
     let command = parse_command(args)?
@@ -179,6 +196,16 @@ fn execute() needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.
             expire_history_sqlite(state_dir, ClockSource.wall_ns(), history_config.retention_days)?
             let idle_threshold = load_idle_threshold_seconds(config_dir)?
             run_live_worker(state_dir, config_dir, window.to_u64() * NANOSECONDS_PER_MINUTE, history_config, idle_threshold, previous_blockage)?
+        }
+        .Deliver => {
+            let worker_lock = acquire_worker_lock()?
+            defer std.sys.Fs.Lock.release(move worker_lock)
+            let idle_threshold = load_idle_threshold_seconds(config_dir)?
+            let outcome = run_manual_delivery_once(
+                state_dir, config_dir, history_config, idle_threshold,
+                WORKER_MAX_PLAYBACK_POLLS, 0u64,
+            )?
+            write_manual_delivery_outcome(outcome)?
         }
         .Discard { ids } => {
             let .Some(uid) = std.os.current_euid() else { fail .Storage }
@@ -302,7 +329,7 @@ fn acquire_worker_lock() -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.FsSys, s
 
 fn report_failure(failure: AppError) -> u8 needs { std.sys.Stdio } {
     let message = match failure {
-        AppError.Usage => "usage: say_something push [--stdin | --] [--source SOURCE --key KEY] TEXT | status [--ids] | worker [--reset-terminal] | discard ID... | history [--limit 1..100 | --clear]\n",
+        AppError.Usage => "usage: say_something push [--stdin | --] [--source SOURCE --key KEY] TEXT | status [--ids] | worker [--reset-terminal] | deliver | discard ID... | history [--limit 1..100 | --clear]\n",
         AppError.InvalidUtf8 => "say_something: input must be valid UTF-8\n",
         AppError.TooLong => "say_something: input exceeds the 16384-byte or metadata limit\n",
         AppError.Empty => "say_something: input must contain non-whitespace text\n",
@@ -321,9 +348,10 @@ fn report_failure(failure: AppError) -> u8 needs { std.sys.Stdio } {
 pub fn main() -> u8 {
     provide {
         std.sys.Host, std.sys.FsSys, SystemClock, SqliteQueue, SystemPresence,
-        SystemWorkerPresence, SystemWorkerClock, SystemDeliveryUnavailable, NoWorkerQueueHook,
+        SystemWorkerPresence, SystemWorkerClock, MacSaySpeaker, NoWorkerQueueHook, SystemManualDeliveryApproval,
         SystemOpenRouterCredential, SystemOpenRouterTransport,
         SystemAnthropicCredential, SystemAnthropicTransport,
+        MacSaySys, ManualDeliveryConsentSys,
     } {
         try {
             execute()?
@@ -356,6 +384,10 @@ test "push parses stdin and status and rejects conflicting forms" {
     assert parse_command(worker)? is Command.Worker { reset_terminal: false }
     let reset_worker: Vec<str> = ["worker", "--reset-terminal"].to_vec()
     assert parse_command(reset_worker)? is Command.Worker { reset_terminal: true }
+    let deliver: Vec<str> = ["deliver"].to_vec()
+    assert parse_command(deliver)? is Command.Deliver
+    let deliver_args: Vec<str> = ["deliver", "--force"].to_vec()
+    assert (try { parse_command(deliver_args)? }) is .Err(AppError.Usage)
     let history: Vec<str> = ["history"].to_vec()
     assert parse_command(history)? is Command.History { limit: 20, clear: false }
     let limited: Vec<str> = ["history", "--limit", "100"].to_vec()

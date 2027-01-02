@@ -6,8 +6,8 @@ Package {
     caps: [.Env, .Stdio, .Clock, .Fs, .Random, .Process]
     deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }, Dep { name: "toml", source: .Blood }]
     ffi: Ffi {
-        symbols: ["say_something_openrouter_post", "say_something_anthropic_post", "say_something_macsay_start", "say_something_macsay_poll", "say_something_macsay_finish", "say_something_macsay_cancel", "say_something_macos_presence_probe"]
-        common: Link { c_sources: ["native/openrouter_curl.c", "native/anthropic_curl.c", "native/macos_speech.c", "native/macos_presence.c"], libs: ["curl"] }
+        symbols: ["say_something_openrouter_post", "say_something_anthropic_post", "say_something_macsay_start", "say_something_macsay_poll", "say_something_macsay_finish", "say_something_macsay_cancel", "say_something_macos_presence_probe", "say_something_confirm_manual_delivery"]
+        common: Link { c_sources: ["native/openrouter_curl.c", "native/anthropic_curl.c", "native/macos_speech.c", "native/macos_presence.c", "native/manual_delivery_consent.c"], libs: ["curl"] }
         macos: Link { frameworks: ["CoreGraphics", "SystemConfiguration", "CoreFoundation"] }
     }
 }

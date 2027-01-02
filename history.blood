@@ -63,6 +63,48 @@ struct WorkerReport {
     blockage_reason: Option<WorkerBlockReason>,
 }
 
+enum ManualDeliveryOutcome { UnsupportedPlatform, NoPending, SessionAway, InvalidConfiguration, NotConfirmed, Attempt(WorkerReport) }
+
+extern service ManualDeliveryConsentSys {
+    fn confirm(details: [u8]) -> i32 = "say_something_confirm_manual_delivery"
+}
+
+service ManualDeliveryApproval default ManualDeliveryDenied {
+    fn confirm(details: str) -> bool
+}
+
+layer ManualDeliveryDenied: ManualDeliveryApproval {
+    fn confirm(details: str) -> bool { let _ = details; false }
+}
+
+layer SystemManualDeliveryApproval: ManualDeliveryApproval needs { ManualDeliveryConsentSys } {
+    fn confirm(details: str) -> bool {
+        let bytes = std.bytes.of_str(details)
+        ManualDeliveryConsentSys.confirm(bytes.view_of()) == 1
+    }
+}
+
+layer FakeManualDeliveryApproved: ManualDeliveryApproval {
+    fn confirm(details: str) -> bool { details.contains("synthetic") }
+}
+
+layer FakeManualDeliveryDeclined: ManualDeliveryApproval {
+    fn confirm(details: str) -> bool { let _ = details; false }
+}
+
+// Manual foreground delivery treats the user's explicit confirmation as the
+// positive presence signal, but still honors definite away evidence (lock or
+// idle) from the platform probe at every worker check.
+layer ConfirmedManualWorkerPresence: WorkerPresence needs { PresenceService } {
+    fn probe(ordinal: u64, idle_threshold_seconds: u64) -> PresenceResult {
+        let _ = ordinal
+        match PresenceService.probe(idle_threshold_seconds) {
+            PresenceResult.Away => PresenceResult.Away,
+            PresenceResult.Present | PresenceResult.Unknown => PresenceResult.Present,
+        }
+    }
+}
+
 struct WorkerHeartbeatMemory {
     reason: Option<WorkerBlockReason>,
     affected_ids: Vec<i64>,
@@ -1768,6 +1810,61 @@ priv fn run_delivery_attempt(
         canceled_events, ids, .Some(deadline),
         if reaped { WorkerBlockReason.PlaybackUnavailable } else { WorkerBlockReason.CancelCleanupFailed },
     )
+}
+
+priv fn selection_with_manual_label(selection: WorkerModelSelection) -> (WorkerModelSelection, str) fails { AppError } {
+    match selection {
+        WorkerModelSelection.Invalid => (WorkerModelSelection.Invalid, "invalid provider/model configuration"),
+        WorkerModelSelection.OpenRouter { model_id } => {
+            let label = escape_terminal_controls(model_id)?
+            let copied_id = model_id.clone()
+            (WorkerModelSelection.OpenRouter { model_id: copied_id }, "OpenRouter model ${label}")
+        },
+        WorkerModelSelection.Anthropic { model_id } => {
+            let label = escape_terminal_controls(model_id)?
+            let copied_id = model_id.clone()
+            (WorkerModelSelection.Anthropic { model_id: copied_id }, "Anthropic model ${label}")
+        },
+    }
+}
+
+// Deliberate, foreground, one-page path. This bypasses the collection window,
+// but never the provider's configured selection, the explicit TTY confirmation,
+// the final queue/freshness checks, or definite platform-away cancellation.
+pub fn run_manual_delivery_once(
+    state_dir: str,
+    config_dir: str,
+    history_config: HistoryConfig,
+    idle_threshold_seconds: u64,
+    playback_poll_limit: u64,
+    clock_sample_base: u64,
+) -> ManualDeliveryOutcome needs {
+    QueueStore, PresenceService, ManualDeliveryApproval, WorkerClock, DeliverySpeaker, std.sys.Fs,
+    WorkerQueueHook, OpenRouterCredential, OpenRouterTransport, AnthropicCredential, AnthropicTransport,
+} fails { AppError } {
+    if !(std.os.target() is .MacOs) { return ManualDeliveryOutcome.UnsupportedPlatform }
+    let snapshot = QueueStore.delivery_snapshot(state_dir, .None)?
+    if snapshot.receipts.is_empty() { return ManualDeliveryOutcome.NoPending }
+    if PresenceService.probe(idle_threshold_seconds) is PresenceResult.Away {
+        return ManualDeliveryOutcome.SessionAway
+    }
+    if !DeliverySpeaker.available() { return ManualDeliveryOutcome.UnsupportedPlatform }
+
+    let config = select_worker_configuration(config_dir)
+    let (selection, model_label) = selection_with_manual_label(config.model)?
+    if selection is WorkerModelSelection.Invalid { return ManualDeliveryOutcome.InvalidConfiguration }
+    let details = "Immediate manual delivery will submit all ${snapshot.count} pending receipt texts and metadata to ${model_label}, then speak at most one page. This bypasses the configured collection window."
+    if !ManualDeliveryApproval.confirm(details) { return ManualDeliveryOutcome.NotConfirmed }
+
+    let .Some(head_id) = snapshot.head_id else { fail AppError.Storage }
+    let deadline = HeadDeadline { receipt_id: head_id, monotonic_due_ns: WorkerClock.monotonic_ns(clock_sample_base) }
+    let report = provide { ConfirmedManualWorkerPresence } {
+        run_delivery_attempt(
+            state_dir, selection, config.persona, true, snapshot, deadline, history_config,
+            idle_threshold_seconds, playback_poll_limit, clock_sample_base,
+        )?
+    }
+    ManualDeliveryOutcome.Attempt(report)
 }
 
 priv fn retry_backoff_ns(failure_count: u64) -> u64 {
@@ -4138,4 +4235,111 @@ test "pre-history pending-only fixture reopens and worker delivers its original 
 
 test "terminal display escapes control bytes and line separators without changing ordinary Unicode" {
     assert escape_terminal_controls("line\nnext\t\u{1b}[31m café\u{0085}\u{2028}next")? == "line\\x0Anext\\x09\\x1B[31m café\\xC2\\x85\\u{2028}next"
+}
+
+test "manual delivery requires explicit approval before credentials or provider requests" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, TestClock, SqliteQueue,
+        FakeWorkerClock, FakePresent, FakeManualDeliveryDeclined, FakeCaptureDelivery,
+        FakeOpenRouterCallAuditFs, FakeAuditedOpenRouterCredential, FakeAuditedStructuredOpenRouterTransport,
+        FakeAnthropicCallAuditFs, FakeAuditedAnthropicCredential, FakeAuditedAnthropicTransport, NoWorkerQueueHook } {
+        ensure_private_dir("/test")?
+        ensure_private_dir("/test/manual-config")?
+        ensure_private_dir("/state/manual-declined")?
+        OpenRouterCallAudit.reset()?
+        AnthropicCallAudit.reset()?
+        let config = std.bytes.of_str("[model]\nprovider = \"openrouter\"\nid = \"synthetic-openrouter\"\n")
+        std.sys.Fs.write_atomic("/test/manual-config/config.toml", config.view_of())?
+        let id = enqueue_sqlite("/state/manual-declined", "synthetic private manual fixture", .Some("ci"), .Some("api"), .Some(98000000000))?
+        let outcome = run_manual_delivery_once(
+            "/state/manual-declined", "/test/manual-config", parse_history_config("[history]\nenabled = true\n")?,
+            DEFAULT_IDLE_THRESHOLD_SECONDS, 4u64, 0u64,
+        )?
+        assert outcome is ManualDeliveryOutcome.NotConfirmed
+        assert OpenRouterCallAudit.counts()? == (0u64, 0u64)
+        assert AnthropicCallAudit.counts()? == (0u64, 0u64)
+        assert snapshot_sqlite("/state/manual-declined", .None)?.receipts[0].receipt_id == id
+        assert !(try { std.sys.Fs.exists("/test/final-speech")? } catch { std.sys.IoError { .. } => false })
+    }
+}
+
+test "manual foreground delivery submits configured provider data and speaks one acknowledged page" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, TestClock, SqliteQueue,
+        FakeWorkerClock, FakePresent, FakeManualDeliveryApproved, FakeCaptureDelivery,
+        FakeStructuredOpenRouterTransport, FakeOpenRouterCredential,
+        FakeAnthropicTransport, FakeAnthropicCredential, NoWorkerQueueHook } {
+        ensure_private_dir("/test")?
+        ensure_private_dir("/test/manual-config")?
+        ensure_private_dir("/state/manual-approved")?
+        let config = std.bytes.of_str("[model]\nprovider = \"openrouter\"\nid = \"synthetic-openrouter\"\n")
+        std.sys.Fs.write_atomic("/test/manual-config/config.toml", config.view_of())?
+        let first = enqueue_sqlite("/state/manual-approved", "synthetic manual delivery fixture", .Some("ci"), .Some("api"), .Some(98000000000))?
+        let history_config = parse_history_config("[history]\nenabled = true\n")?
+        let outcome = run_manual_delivery_once(
+            "/state/manual-approved", "/test/manual-config", history_config,
+            DEFAULT_IDLE_THRESHOLD_SECONDS, 4u64, 0u64,
+        )?
+        let ManualDeliveryOutcome.Attempt(report) = outcome else { fail AppError.Storage }
+        assert report.status is DeliveryCycleResult.Acked
+        assert report.pending_ids.is_empty()
+        assert worker_event_count(report.events, .Summarize) == 1u64
+        assert worker_event_count(report.events, .Presentation) == 1u64
+        assert worker_event_count(report.events, .Start) == 1u64
+        assert worker_event_count(report.events, .Ack) == 1u64
+        assert snapshot_sqlite("/state/manual-approved", .None)?.count == 0
+        let speech = try { std.sys.Fs.read_text("/test/final-speech")? } catch { _ => fail AppError.Storage }
+        assert !speech.is_empty()
+        let entries = read_history_sqlite("/state/manual-approved", 100000000000, 30, 20)?
+        assert entries.len() == 1u64 && entries[0].final_text == speech
+        assert first == 1i64
+    }
+}
+
+test "manual foreground delivery dispatches Anthropic without OpenRouter fallback" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, TestClock, SqliteQueue,
+        FakeWorkerClock, FakePresent, FakeManualDeliveryApproved, FakeCaptureDelivery,
+        FakeOpenRouterCallAuditFs, FakeAuditedOpenRouterCredential, FakeAuditedStructuredOpenRouterTransport,
+        FakeAnthropicCallAuditFs, FakeAuditedAnthropicCredential, FakeAuditedAnthropicTransport,
+        NoWorkerQueueHook } {
+        ensure_private_dir("/test")?
+        ensure_private_dir("/test/manual-anthropic-config")?
+        ensure_private_dir("/state/manual-anthropic")?
+        OpenRouterCallAudit.reset()?
+        AnthropicCallAudit.reset()?
+        let config = std.bytes.of_str("[model]\nprovider = \"anthropic\"\nid = \"claude-synthetic\"\n")
+        std.sys.Fs.write_atomic("/test/manual-anthropic-config/config.toml", config.view_of())?
+        let _ = enqueue_sqlite("/state/manual-anthropic", "synthetic Anthropic manual fixture", .None, .None, .Some(98000000000))?
+        let outcome = run_manual_delivery_once(
+            "/state/manual-anthropic", "/test/manual-anthropic-config", parse_history_config("")?,
+            DEFAULT_IDLE_THRESHOLD_SECONDS, 4u64, 0u64,
+        )?
+        let ManualDeliveryOutcome.Attempt(report) = outcome else { fail AppError.Storage }
+        assert report.status is DeliveryCycleResult.Acked
+        assert AnthropicCallAudit.counts()? == (2u64, 2u64)
+        assert OpenRouterCallAudit.counts()? == (0u64, 0u64)
+        assert snapshot_sqlite("/state/manual-anthropic", .None)?.count == 0
+    }
+}
+
+test "manual foreground delivery refuses definite away before prompting or touching providers" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, TestClock, SqliteQueue,
+        FakeWorkerClock, FakeAway, FakeManualDeliveryApproved, FakeCaptureDelivery,
+        FakeOpenRouterCallAuditFs, FakeAuditedOpenRouterCredential, FakeAuditedStructuredOpenRouterTransport,
+        FakeAnthropicCallAuditFs, FakeAuditedAnthropicCredential, FakeAuditedAnthropicTransport, NoWorkerQueueHook } {
+        ensure_private_dir("/test")?
+        ensure_private_dir("/test/manual-away-config")?
+        ensure_private_dir("/state/manual-away")?
+        OpenRouterCallAudit.reset()?
+        AnthropicCallAudit.reset()?
+        let config = std.bytes.of_str("[model]\nprovider = \"openrouter\"\nid = \"synthetic-openrouter\"\n")
+        std.sys.Fs.write_atomic("/test/manual-away-config/config.toml", config.view_of())?
+        let id = enqueue_sqlite("/state/manual-away", "synthetic away fixture", .None, .None, .Some(98000000000))?
+        let outcome = run_manual_delivery_once(
+            "/state/manual-away", "/test/manual-away-config", parse_history_config("")?,
+            DEFAULT_IDLE_THRESHOLD_SECONDS, 4u64, 0u64,
+        )?
+        assert outcome is ManualDeliveryOutcome.SessionAway
+        assert OpenRouterCallAudit.counts()? == (0u64, 0u64)
+        assert AnthropicCallAudit.counts()? == (0u64, 0u64)
+        assert snapshot_sqlite("/state/manual-away", .None)?.receipts[0].receipt_id == id
+    }
 }

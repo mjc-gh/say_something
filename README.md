@@ -1,6 +1,6 @@
 # say_something
 
-A Blood CLI for durable batching of context updates. It accepts updates into a private local queue and provides a manually invoked, fail-closed worker. OpenRouter and direct Anthropic request paths are integrated into the same worker lifecycle behind presence and speaker-availability gates, but the current system presence and delivery bindings fail closed, so this build does not contact a model provider or play audio. Automatic delivery remains blocked until exact desktop presence transitions and cancellable local playback are live-verified. Start with the [tracer-bullet roadmap](plans/README.md).
+A Blood CLI for durable batching of context updates. It accepts updates into a private local queue. The background `worker` remains fail-closed because macOS presence cannot currently prove an unlocked session. On macOS, `deliver` offers a deliberate foreground, one-page path: it requires a terminal confirmation naming the selected provider/model and receipt count, uses the native speaker, and still aborts on definite locked/idle evidence. It treats that explicit action—not the unverified presence probe—as authorization when presence is otherwise unknown. Automatic delivery remains disabled. Start with the [tracer-bullet roadmap](plans/README.md).
 
 ## Blood development
 
@@ -86,9 +86,14 @@ invoked `worker` stays running and polls once per second. Its macOS session, con
 input-idle signals can report only definite negative evidence; missing or contradictory signals
 remain unknown. An absent undocumented lock key never proves the screen unlocked; an explicitly
 boolean `true` from that field is used only as negative locked evidence. The system presence provider
-never reports `Present`, and `SystemDeliveryUnavailable` is the only delivery provider bound by the
-CLI. Either gate prevents the production worker from reaching OpenRouter; no production path reaches
-`MacSaySpeaker`, acknowledges work, or contacts a cloud provider with these bindings.
+never reports `Present`. The background `worker` therefore cannot reach either provider, start
+`MacSaySpeaker`, or acknowledge work. The separate macOS `deliver` command requires an interactive
+terminal and the exact phrase `SEND AND SPEAK`; it presents the selected provider/model, receipt count,
+and a warning that all pending text and metadata will be sent and one page spoken immediately,
+bypassing the collection window. It sends nothing if standard input or output is not a terminal, the
+user declines, the session is definitely away/locked, or the speech backend is unavailable. This
+explicit confirmation authorizes the foreground attempt when OS presence is unknown; it does not make
+the automatic presence gate reliable.
 The oldest receipt keeps its in-memory monotonic deadline across polling ticks; restart recomputes
 eligibility from the stored receipt time. When empty, the worker clears its blockage record and sleeps.
 Unresolved cleanup-terminal records are the exception: they remain latched and monitored even if the
@@ -113,13 +118,32 @@ exactly mode `0700`; the only file in it is the persistent OS lock sentinel
 `/tmp/say_something-worker-UID/.worker.lock.lock`, a regular `0600` file verified for the same owner
 before locking. A stale or pre-created path with another owner, unsafe
 mode, or symlink fails closed; the app never removes the persistent lock sentinel. No queue or other
-product state is stored there. The manually invoked worker holds the per-UID lock until stopped,
-retries status polling without speaking, and never removes pending work in this build. Presence is
+product state is stored there. The manually invoked background worker holds the per-UID lock until
+stopped, retries status polling without speaking, and never removes pending work. Presence is
 only diagnostic: the undocumented lock field is not enough to prove unlock, and no supported
-combination has live-verified presence transitions or audio cancellation. The production command
-does not run the deterministic test driver or attempt playback. A
+combination has live-verified presence transitions or audio cancellation. The background worker does
+not run the deterministic test driver or attempt playback. A
 future-dated receipt's standalone estimate is no more than one full configured window away; a future
 worker can recompute that wait after restart.
+
+## Immediate manual delivery (macOS, experimental)
+
+With an explicit `[model] provider = "openrouter"` or `"anthropic"` selection and the matching key
+available in the current process environment, run `say_something deliver` in an interactive terminal.
+The command shows the provider/model and pending receipt count, explains that all current pending text
+and metadata will be submitted and one page spoken immediately, and requires the exact response
+`SEND AND SPEAK`. It refuses non-terminal stdin/stdout, a declined prompt, definite away/locked or
+idle evidence, and an unavailable speaker. It uses the existing bounded reconciliation, freshness,
+page, playback, and exact acknowledgement path, but delivers at most one page per invocation; invoke
+again to confirm another page. This is an explicit immediate action and bypasses the configured batch
+window. Do not put it in a service, script, or login item.
+
+This is a pragmatic foreground path, not a replacement for a verified presence adapter. When OS
+presence is unknown, the explicit typed confirmation authorizes the one-page attempt. During playback,
+the command still cancels on definite away evidence, but the lock signal is undocumented and may be
+missing; do not treat this mode as safe unattended delivery. The background `worker` remains hard-
+fail-closed and does not send requests or speak. The integrated `deliver` path has deterministic fake
+coverage, but its live provider, audio, cancellation, and acknowledgement behavior is not yet accepted.
 
 `briefing_too_large` is terminal for the affected head: stop the worker, use `discard ID...` on that
 receipt, then restart. `retry_exhausted` stops attempts for the current worker process; fix the
@@ -208,12 +232,12 @@ has completed and the child has been reaped successfully. It stores the exact fi
 nanosecond completion time together with acknowledgement of exactly the represented pending IDs. A
 later-arriving ID is not part of that acknowledgement. Deterministic tests exercise the selected
 provider/presentation and fake speaker through this same worker lifecycle, including disabled history,
-playback/cancellation failures, and transaction rollback. **The production worker remains fail-closed**:
-its presence and delivery bindings do not permit provider requests, speech, acknowledgement, or
-history, so the CLI can inspect and clear history but no live delivered-history claim is made. Even
-with a live-validated backend, this records confirmed backend completions rather than proving what the
-user heard: partial speech followed by failure, or a crash after playback before the atomic commit,
-may mean the user heard a recap that history misses and the pending batch can replay.
+playback/cancellation failures, and transaction rollback. The background worker remains fail-closed.
+The separate foreground `deliver` command can exercise the transaction only after the explicit TTY
+confirmation described above; its integrated behavior has fake coverage but no live end-to-end
+acceptance yet. Even with a live-validated backend, this records confirmed backend completions rather
+than proving what the user heard: partial speech followed by failure, or a crash after playback before
+the atomic commit, may mean the user heard a recap that history misses and the pending batch can replay.
 
 Run deterministic native CLI contention/reopen smoke checks with `tests/smoke.sh build/say_something`
 (the smoke script uses the host `sqlite3` CLI for independent file inspection). It deliberately avoids
@@ -227,7 +251,7 @@ plaintext up to 16,710 bytes, polls presence during playback, cancels and reaps 
 acknowledges only represented IDs after a completed-and-reaped result. Its test policy uses a 1-second
 poll, at most 1,800 playback polls / 30 minutes, and at most 3 retries with 1/2/4 second backoff. A
 finite playback timeout can still be too short for some inputs; those updates remain pending. It is
-**not wired into production**. The macOS-only `MacSaySpeaker` process boundary uses `posix_spawn`
+not used by the fail-closed background worker. The macOS-only `MacSaySpeaker` process boundary uses `posix_spawn`
 directly (no shell; argv is only `say -f -`, with no rate override or utterance; stdin is a
 nonblocking socketpair; stdout/stderr are suppressed). The child inherits the ordinary system
 environment except `OPENROUTER_API_KEY` and `ANTHROPIC_API_KEY`; the parent environment is untouched.
@@ -255,9 +279,9 @@ clang -std=c11 -Wall -Wextra -Werror native/macos_speech.c tools/macos-speech-pr
 
 Both commands speak; the second requests cancellation after four seconds. They do not use the worker
 or queue, and the printed process timings do not establish when audible output actually stopped. The
-package already grants `.Process` for this adapter, but the CLI still does not provide `MacSaySpeaker`. The
-production worker binds `SystemDeliveryUnavailable`; it has no verified unlock signal, live-tested
-audio stop, or live-supported delivery. The queue contains only the worker's content-free blockage
+CLI binds this adapter only for the explicit foreground `deliver` command; the background worker
+still cannot pass its hard-Unknown presence gate. There is no verified unlock signal, live-tested
+audio stop, or accepted end-to-end delivery. The queue contains only the worker's content-free blockage
 heartbeat, not retry state or playback history. Terminal failures retain diagnostic reasons and IDs;
 they do not authorize replay. None of the fake results establish those claims or a cancellation-
 latency guarantee.
@@ -303,12 +327,13 @@ id = "openai/your-chosen-model"
 ```
 
 The local config must explicitly choose `[model] provider = "openrouter"` or `"anthropic"` and a
-nonempty `id`. The worker selects and caches that provider/model when it starts; a config edit is
-observed only by a restarted worker. The selected worker environment variable is the only key read
-(`OPENROUTER_API_KEY` or `ANTHROPIC_API_KEY`), and only after both verified presence and speaker
-availability. No credential is accepted in config or CLI arguments. The current production presence
-provider downgrades every `Present` result to `Unknown`, and `SystemDeliveryUnavailable` remains bound;
-so neither gate passes and the production worker cannot contact either provider or speak. Setup,
+nonempty `id`. The background worker selects and caches that provider/model when it starts; a config
+edit is observed only by a restarted worker. The selected environment variable is the only key read
+(`OPENROUTER_API_KEY` or `ANTHROPIC_API_KEY`), and only after either verified automatic presence or
+the foreground command's explicit terminal confirmation, plus speaker availability. No credential is
+accepted in config or CLI arguments. The current automatic presence provider downgrades every
+`Present` result to `Unknown`; therefore the background worker cannot contact either provider or
+speak. The explicit `deliver` command is the sole foreground exception. Setup,
 authentication, model, request-size, and output failures keep work pending and publish content-free
 reasons; transient network/rate failures use bounded retries. `push`, `status`, history, and local
 speech remain network-independent. There is no provider/model fallback.
@@ -352,20 +377,20 @@ chunk-level outputs are intermediate, multi-chunk results get a second global re
 and only globally validated groups can become pages. Current per-request/per-page gates, group
 freshness behavior, page budgets, and exact acknowledgement rules are documented in the 05b section
 below. The 05a fixtures remain useful for its factual, timeline, injection, and exact-coverage cases,
-but are not a description of the current chunk/page policy. Production still binds
-`SystemWorkerPresence` (which downgrades `Present` to `Unknown`) and `SystemDeliveryUnavailable`, so
-no model request, playback or acknowledgement can occur through the CLI. Synthetic tests inject fake
-transport/speaker/clock/presence services into the same worker path; they are not live acceptance.
+but are not a description of the current chunk/page policy. The background worker still binds
+`SystemWorkerPresence` (which downgrades `Present` to `Unknown`), so it cannot request a model, play
+audio, or acknowledge through the CLI. The manual foreground command uses the same delivery attempt
+after explicit confirmation. Synthetic tests inject fake transport/speaker/clock/presence services
+into that path; they are not live acceptance.
 Fixture requirements and the reproducible offline procedure are in
 [tests/fixtures/05a-evaluation.md](tests/fixtures/05a-evaluation.md). No live provider/model evaluation
 or audio acceptance has been performed.
 
-If a future live-validated worker can pass the production gates, enabling cloud summarization will opt
-eligible queued updates into transfer: selected update text, source/key metadata when present, and
-neutral system instructions leave the machine. OpenRouter may route requests to upstream providers;
-this app does not constrain upstream routing or guarantee provider-side retention. Use `status --ids`
-followed by `discard ID...` to remove specific updates before an eligible submission. The current
-production bindings remain fail-closed and do not send queued data.
+Using `deliver` opts the current pending backlog into transfer: selected update text, source/key
+metadata when present, and the selected system/persona prompt leave the machine. OpenRouter may route
+requests to upstream providers; this app does not constrain upstream routing or guarantee
+provider-side retention. Use `status --ids` followed by `discard ID...` to remove specific updates
+before confirming a submission. The background worker remains fail-closed and does not send queued data.
 
 ## 05b bounded reconciliation and short pages (production fail-closed)
 
@@ -399,9 +424,10 @@ All of this is exercised in synthetic Blood tests through the same worker attemp
 provider selections. Fake transports, credentials, clock, presence, and speaker use no network or
 audio and do not use the production per-user singleton. The new fixtures and reproducible checks are
 in [tests/fixtures/05b-evaluation.md](tests/fixtures/05b-evaluation.md). Schema/coverage validation
-checks structure and ID accounting, not whether a model interpreted reports correctly. Production
-still binds `SystemWorkerPresence` (forcing `Unknown`) and `SystemDeliveryUnavailable`; real provider
-requests, speech, page timing, model semantics, and platform delivery are not enabled or verified.
+checks structure and ID accounting, not whether a model interpreted reports correctly. The background
+worker still binds `SystemWorkerPresence` (forcing `Unknown`). The manual foreground `deliver` command
+can make real provider requests and speak after TTY confirmation, but its provider compatibility,
+audio, page timing, model semantics, and platform behavior are not live-verified.
 
 ## Daily-use release readiness (open)
 
@@ -409,8 +435,8 @@ The pinned-toolchain native executable builds and the smoke test now exercises p
 restricted `PATH` that contains no Blood compiler. This verifies only that the built CLI runs without
 the development toolchain; it is not a packaged release, login-session test, or startup acceptance.
 There is no LaunchAgent or desktop-autostart template yet. Do not register an unattended worker from
-this checkout: its production presence binding is hard-Unknown and its delivery binding is
-unavailable, so it cannot deliver. The recorded macOS lock/unlock notifications and standalone speech
+this checkout: its production presence binding is hard-Unknown. The foreground `deliver` command is
+not intended for unattended use. The recorded macOS lock/unlock notifications and standalone speech
 cancellation check are observations, not sufficient presence or playback acceptance. Linux desktop
 delivery is also unverified. Startup templates and live release acceptance remain blocked on verified
 presence transitions, playback completion/cancellation, and the appropriate platform checks in

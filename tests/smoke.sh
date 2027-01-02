@@ -315,6 +315,7 @@ grep -qx 'pending: 1' "$tmp/stdout"
 ! grep -q 'synthetic no-toolchain package check' "$tmp/stdout" "$tmp/stderr"
 
 echo "history and fail-closed status smoke: passed (no audio, network, or global worker lock)"
+tests/native_consent.sh
 if [ "$(uname -s)" = Darwin ]; then
     tests/native_presence.sh
     tests/native_speech.sh
